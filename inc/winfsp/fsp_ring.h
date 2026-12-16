@@ -49,7 +49,7 @@ extern "C" {
 #define FSP_RING_CACHELINE_SIZE         64U
 #define FSP_RING_PAGE_SIZE              4096U
 #define FSP_RING_HEADER_OFFSET          0U
-#define FSP_RING_STATS_OFFSET           256U
+#define FSP_RING_STATS_OFFSET           384U
 
 #define FSP_RING_MIN_QUEUE_DEPTH        16U
 #define FSP_RING_MAX_QUEUE_DEPTH        1024U
@@ -99,6 +99,7 @@ extern "C" {
 #define FSP_RING_DOORBELL_FLAG_WAKE          0x00000001U
 #define FSP_RING_DOORBELL_FLAG_DRAIN_CQ      0x00000002U
 #define FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST 0x00000004U /* 诊断/故障注入：测试发布后单条目取消并等待匹配 CQE 归还槽位 */
+#define FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN   0x00000008U /* 优雅停机阶段 1：置 DRAINING、停发布并唤醒用户泵退出，不解除映射 */
 
 /* RequestId 编码：(Epoch:16 << 48) | (Generation:24 << 24) | (SlotIndex:24) */
 static __inline UINT64 FspRingMakeRequestId(UINT32 Epoch, UINT32 Generation, UINT32 SlotIndex)
@@ -127,15 +128,16 @@ static __inline UINT32 FspRingRequestIdSlot(UINT64 RequestId)
 #pragma warning(disable:4201) /* nameless struct/union */
 
 /**
- * 共享内存环头：严格划分为 4 个独立 64 B Cache Line（共 256 B）以消除 False Sharing。
- *   CL0 [0x00..0x3F]：只读元信息 + 会话状态
- *   CL1 [0x40..0x7F]：内核写 SqTail
- *   CL2 [0x80..0xBF]：用户写 SqHead + UserNeedsWakeup
- *   CL3 [0xC0..0xFF]：用户写 CqTail + 内核写 CqHead + KernelNeedsWakeup
+ * 共享内存环头：严格划分为 5 个独立 64 B Cache Line（共 320 B）以彻底消除内核写与用户写 False Sharing。
+ *   CL0 [0x000..0x03F]：静态只读头 + 会话状态
+ *   CL1 [0x040..0x07F]：内核写 SqTail + 内核写 KernelNeedsWakeup
+ *   CL2 [0x080..0x0BF]：用户写 SqHead + 用户写 UserNeedsWakeup
+ *   CL3 [0x0C0..0x0FF]：用户写 CqTail
+ *   CL4 [0x100..0x13F]：内核写 CqHead
  */
-typedef struct _FSP_RING_QUEUE_HEADER
+typedef __declspec(align(64)) struct _FSP_RING_QUEUE_HEADER
 {
-    /* Cache Line 0 [0x00..0x3F] */
+    /* Cache Line 0 [0x000..0x03F] */
     UINT32 Magic;
     UINT32 Version;
     UINT32 QueueId;
@@ -152,38 +154,44 @@ typedef struct _FSP_RING_QUEUE_HEADER
     volatile LONG UserState;
     UINT32 Reserved0[2];
 
-    /* Cache Line 1 [0x40..0x7F] - 内核生产 SQ */
+    /* Cache Line 1 [0x040..0x07F] - 内核写 SqTail + KernelNeedsWakeup */
     volatile LONG SqTail;
-    UINT32 Pad1[15];
+    volatile LONG KernelNeedsWakeup;
+    UINT32 Pad1[14];
 
-    /* Cache Line 2 [0x80..0xBF] - 用户消费 SQ + 用户休眠标志 */
+    /* Cache Line 2 [0x080..0x0BF] - 用户写 SqHead + UserNeedsWakeup */
     volatile LONG SqHead;
     volatile LONG UserNeedsWakeup;
     UINT32 Pad2[14];
 
-    /* Cache Line 3 [0xC0..0xFF] - CQ 索引 + 内核休眠标志 */
+    /* Cache Line 3 [0x0C0..0x0FF] - 用户写 CqTail */
     volatile LONG CqTail;
+    UINT32 Pad3[15];
+
+    /* Cache Line 4 [0x100..0x13F] - 内核写 CqHead */
     volatile LONG CqHead;
-    volatile LONG KernelNeedsWakeup;
-    UINT32 Pad3[13];
+    UINT32 Pad4[15];
 } FSP_RING_QUEUE_HEADER;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_QUEUE_HEADER) == 256,
-    "FSP_RING_QUEUE_HEADER must be exactly 256 bytes (4 x 64B cache lines).");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_QUEUE_HEADER) == 320,
+    "FSP_RING_QUEUE_HEADER must be exactly 320 bytes (5 x 64B cache lines).");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, Magic) == 0,
     "CL0 must start at offset 0.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, SqTail) == 64,
     "CL1 (SqTail) must start at offset 64.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, KernelNeedsWakeup) == 68,
+    "KernelNeedsWakeup must reside in CL1 at offset 68.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, SqHead) == 128,
     "CL2 (SqHead) must start at offset 128.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, UserNeedsWakeup) == 132,
     "UserNeedsWakeup must reside in CL2 at offset 132.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, CqTail) == 192,
     "CL3 (CqTail) must start at offset 192.");
-FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, CqHead) == 196,
-    "CqHead must reside in CL3 at offset 196.");
-FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, KernelNeedsWakeup) == 200,
-    "KernelNeedsWakeup must reside in CL3 at offset 200.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_QUEUE_HEADER, CqHead) == 256,
+    "CL4 (CqHead) must start at offset 256.");
+FSP_RING_STATIC_ASSERT(FSP_RING_STATS_OFFSET >= sizeof(FSP_RING_QUEUE_HEADER) &&
+    (FSP_RING_STATS_OFFSET % FSP_RING_CACHELINE_SIZE) == 0,
+    "FSP_RING_STATS_OFFSET must sit on its own 64B cache line after header.");
 
 /**
  * 可观测统计快照（位于共享区 Page 0 偏移 0x100，并由内核私有副本定期镜像）。

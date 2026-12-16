@@ -1250,10 +1250,11 @@ typedef struct
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY NotifyList;
     FSP_STATISTICS *Statistics;
-    /* FSP-Ring v1 会话状态 */
+    /* FSP-Ring v1 会话状态（RingLock 原子保护 RingSession 与 rundown 获取 / RingAttaching 预约） */
     HANDLE VolumeOwnerProcessId;
-    FAST_MUTEX RingMutex;
+    KSPIN_LOCK RingLock;
     struct _FSP_RING_SESSION * volatile RingSession;
+    BOOLEAN RingAttaching;
     UINT32 RingEpochSeq;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;

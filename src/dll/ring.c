@@ -32,8 +32,8 @@ struct _FSP_RING_CLIENT
     const FSP_RING_SQE *SqEntries;
     FSP_RING_CQE *CqEntries;
 
-    LONG LocalSqHead;
-    LONG LocalCqTail;
+    UINT32 LocalSqHead;
+    UINT32 LocalCqTail;
 
     volatile LONG StopRequested;
     volatile LONG FaultInjectBadCqe;
@@ -97,13 +97,14 @@ static BOOLEAN FspRingWaitCqSpace(FSP_RING_CLIENT *Client, UINT32 Needed)
     UINT32 Spins = 0;
     for (;;)
     {
-        LONG cqHead = ReadAcquire(&Client->Header->CqHead);
+        UINT32 cqHead = (UINT32)ReadAcquire(&Client->Header->CqHead);
         UINT32 used = (UINT32)(Client->LocalCqTail - cqHead);
         if (used <= Client->CqCapacity && (Client->CqCapacity - used) >= Needed)
             return TRUE;
 
         if (0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0) ||
-            FSP_RING_STATE_ACTIVE != ReadAcquire(&Client->Header->KernelState))
+            FSP_RING_STATE_FAULTED == ReadAcquire(&Client->Header->KernelState) ||
+            FSP_RING_STATE_DETACHED == ReadAcquire(&Client->Header->KernelState))
             return FALSE;
 
         /* 确保内核被唤醒以收割 CQ */
@@ -122,14 +123,14 @@ static BOOLEAN FspRingWaitCqSpace(FSP_RING_CLIENT *Client, UINT32 Needed)
 
 static VOID FspRingPushCqe(FSP_RING_CLIENT *Client, const FSP_RING_CQE *Cqe)
 {
-    UINT32 idx = (UINT32)Client->LocalCqTail & Client->CqMask;
+    UINT32 idx = Client->LocalCqTail & Client->CqMask;
     memcpy(&Client->CqEntries[idx], Cqe, sizeof(*Cqe));
     Client->LocalCqTail++;
 }
 
 static VOID FspRingFlushCq(FSP_RING_CLIENT *Client, BOOLEAN ForceWake)
 {
-    WriteRelease(&Client->Header->CqTail, Client->LocalCqTail);
+    WriteRelease(&Client->Header->CqTail, (LONG)Client->LocalCqTail);
     FspRingWakeKernelIfNeeded(Client, ForceWake);
 }
 
@@ -140,11 +141,11 @@ static VOID FspRingInjectBadCqesOnce(FSP_RING_CLIENT *Client, const FSP_RING_CQE
     if (0 != InterlockedCompareExchange(&Client->FaultInjectedDone, 1, 0))
         return;
 
-    /* 立即先刷出正常 CQE 并等待内核完成它，再注入 4 条坏 CQE 精确验证内核丢弃逻辑 */
+    /* 立即先刷出正常 CQE 并等待内核完成它，再注入 5 条坏 CQE 精确验证内核丢弃逻辑 */
     FspRingFlushCq(Client, TRUE);
     for (UINT32 w = 0; w < 200; w++)
     {
-        if (ReadAcquire(&Client->Header->CqHead) == Client->LocalCqTail)
+        if ((UINT32)ReadAcquire(&Client->Header->CqHead) == Client->LocalCqTail)
             break;
         Sleep(1);
     }
@@ -327,7 +328,7 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
 
     for (;;)
     {
-        LONG sqTail = ReadAcquire(&Client->Header->SqTail);
+        UINT32 sqTail = (UINT32)ReadAcquire(&Client->Header->SqTail);
         UINT32 avail = (UINT32)(sqTail - Client->LocalSqHead);
         if (avail > Client->SqCapacity)
             avail = Client->SqCapacity;
@@ -339,11 +340,11 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
             {
                 FSP_RING_SQE LocalSqe;
                 FSP_RING_CQE LocalCqe;
-                UINT32 sqIdx = (UINT32)Client->LocalSqHead & Client->SqMask;
+                UINT32 sqIdx = Client->LocalSqHead & Client->SqMask;
 
                 memcpy(&LocalSqe, &Client->SqEntries[sqIdx], sizeof(LocalSqe));
                 Client->LocalSqHead++;
-                WriteRelease(&Client->Header->SqHead, Client->LocalSqHead);
+                WriteRelease(&Client->Header->SqHead, (LONG)Client->LocalSqHead);
 
                 FspRingExecuteSqe(Client, &LocalSqe, &LocalCqe);
 
@@ -372,7 +373,7 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
             BOOLEAN More = FALSE;
             for (UINT32 spin = 0; spin < FSP_RING_USER_SHORT_SPIN_ITERS; spin++)
             {
-                if (Client->LocalSqHead != ReadAcquire(&Client->Header->SqTail) ||
+                if (Client->LocalSqHead != (UINT32)ReadAcquire(&Client->Header->SqTail) ||
                     0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0))
                 {
                     More = TRUE;
@@ -386,13 +387,19 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
 
         if (0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0) ||
             FSP_RING_STATE_ACTIVE != ReadAcquire(&Client->Header->KernelState))
+        {
+            /* 退出前做最后一次已交付 SQE 检查，避免 DRAINING 与最后一条 SQE 竞争 */
+            if (Client->LocalSqHead != (UINT32)ReadAcquire(&Client->Header->SqTail) &&
+                FSP_RING_STATE_FAULTED != ReadAcquire(&Client->Header->KernelState))
+                continue;
             break;
+        }
 
         /* 严格双边屏障睡眠协议（RING-04）：置标志 -> MemoryBarrier -> 复查谓词 -> Wait */
         InterlockedExchange(&Client->Header->UserNeedsWakeup, 1);
         MemoryBarrier();
 
-        if (Client->LocalSqHead != ReadAcquire(&Client->Header->SqTail) ||
+        if (Client->LocalSqHead != (UINT32)ReadAcquire(&Client->Header->SqTail) ||
             0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0) ||
             FSP_RING_STATE_ACTIVE != ReadAcquire(&Client->Header->KernelState))
         {
@@ -531,9 +538,20 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
     if (0 != FinalStats)
         memset(FinalStats, 0, sizeof(*FinalStats));
 
-    if (Client->Attached && 0 != Client->Header)
+    if (Client->Attached)
     {
-        /* 先请求用户泵线程处理完当前已看到的 SQE 后退出 */
+        /* 两阶段优雅停机（RINGPOC-04）：
+         * 阶段 1：先通知内核置 DRAINING、停新发布并唤醒用户泵，但不解除共享内存映射；
+         *         等待用户泵处理完所有已交付 SQE、刷出所有 CQE 并彻底退出后再调 DETACH。 */
+        FSP_RING_DOORBELL_IN DrainIn;
+        DrainIn.Flags = FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | FSP_RING_DOORBELL_FLAG_WAKE;
+        DrainIn.Reserved0 = 0;
+        (VOID)FspRingDeviceIoControlSync(
+            Client->VolumeHandle,
+            FSP_IOCTL_RING_DOORBELL,
+            &DrainIn, sizeof(DrainIn),
+            0, 0, 0);
+
         InterlockedExchange(&Client->StopRequested, 1);
         SetEvent(Client->StopEvent);
         SetEvent(Client->UserWakeEvent);
@@ -546,6 +564,7 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
         Client->PumpThread = 0;
     }
 
+    /* 阶段 2：用户泵已彻底退出不再访问共享视图，安全执行 DETACH（冲刷 CQE、停内核泵并解绑映射） */
     NTSTATUS Status = STATUS_SUCCESS;
     if (Client->Attached)
     {

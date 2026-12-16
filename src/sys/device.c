@@ -446,8 +446,9 @@ static NTSTATUS FspFsvolDeviceInit(PDEVICE_OBJECT DeviceObject)
     FsvolDeviceExtension->InitDoneInfo = 1;
 
     /* initialize FSP-Ring v1 state */
-    ExInitializeFastMutex(&FsvolDeviceExtension->RingMutex);
+    KeInitializeSpinLock(&FsvolDeviceExtension->RingLock);
     FsvolDeviceExtension->RingSession = 0;
+    FsvolDeviceExtension->RingAttaching = FALSE;
     FsvolDeviceExtension->RingEpochSeq = 0;
     FsvolDeviceExtension->InitDoneRing = 1;
 
