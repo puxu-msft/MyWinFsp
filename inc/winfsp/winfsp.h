@@ -2193,6 +2193,7 @@ typedef struct _FSP_RING_CLIENT_CONFIG
     UINT32 SmallSlotCount;
     UINT32 LargeSlotCount;
     UINT32 FaultInjectBadCqe;
+    UINT32 MaxPullBatch;
 } FSP_RING_CLIENT_CONFIG;
 
 FSP_API NTSTATUS FspRingQueryCaps(HANDLE VolumeHandle, FSP_RING_CAPS *Caps);

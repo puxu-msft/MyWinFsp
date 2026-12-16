@@ -13,10 +13,12 @@
 #include <winfsp/winfsp.h>
 #pragma warning(pop)
 
-static_assert(FSP_RING_PROTOCOL_VERSION == 0x00010002U, "Version mismatch");
+static_assert(FSP_RING_PROTOCOL_VERSION == 0x00010003U, "Version mismatch");
 static_assert(FSP_RING_MAGIC == 0x52505346U, "Magic mismatch");
 static_assert(FSP_RING_MAX_QUEUES == 16U, "MaxQueues != 16");
 static_assert(FSP_RING_DEFAULT_QUEUES == 4U, "DefaultQueues != 4");
+static_assert(FSP_RING_DEFAULT_PULL_BATCH == 8U, "DefaultPullBatch != 8");
+static_assert(FSP_RING_MAX_PULL_BATCH == 8U, "MaxPullBatch != 8");
 static_assert(sizeof(FSP_RING_QUEUE_HEADER) == 320, "Header size != 320");
 static_assert(alignof(FSP_RING_QUEUE_HEADER) == 64, "Header align != 64");
 static_assert(offsetof(FSP_RING_QUEUE_HEADER, Magic) == 0, "CL0 offset != 0");
@@ -37,8 +39,8 @@ static_assert(offsetof(FSP_RING_CQE, Op) == 32, "CQE Op offset != 32");
 static_assert(sizeof(FSP_RING_STATS) == 256, "STATS size != 256");
 static_assert(alignof(FSP_RING_STATS) == 8, "STATS align != 8");
 static_assert(sizeof(FSP_RING_CAPS) == 56, "CAPS size != 56");
-static_assert(sizeof(FSP_RING_ATTACH_IN) == 160, "ATTACH_IN size != 160");
-static_assert(offsetof(FSP_RING_ATTACH_IN, UserWakeEventHandles) == 32, "ATTACH_IN UserWakeEventHandles offset != 32");
+static_assert(sizeof(FSP_RING_ATTACH_IN) == 32, "ATTACH_IN size != 32");
+static_assert(offsetof(FSP_RING_ATTACH_IN, MaxPullBatch) == 28, "ATTACH_IN MaxPullBatch offset != 28");
 static_assert(sizeof(FSP_RING_ATTACH_OUT) == 112, "ATTACH_OUT size != 112");
 static_assert(offsetof(FSP_RING_ATTACH_OUT, QueueStride) == 24, "ATTACH_OUT QueueStride offset != 24");
 static_assert(sizeof(FSP_RING_DOORBELL_IN) == 16, "DOORBELL_IN size != 16");
@@ -63,12 +65,13 @@ int main()
         return 1;
     }
 
-    std::printf("FSP-Ring v1.2 C++17 layout test PASSED: Version=0x%08X Header=%zu SQE=%zu CQE=%zu FileInfo=%zu Stats=%zu\n",
+    std::printf("FSP-Ring v1.3 C++17 layout test PASSED: Version=0x%08X Header=%zu SQE=%zu CQE=%zu FileInfo=%zu Stats=%zu AttachIn=%zu\n",
         FSP_RING_PROTOCOL_VERSION,
         sizeof(FSP_RING_QUEUE_HEADER),
         sizeof(FSP_RING_SQE),
         sizeof(FSP_RING_CQE),
         sizeof(FSP_FSCTL_FILE_INFO),
-        sizeof(FSP_RING_STATS));
+        sizeof(FSP_RING_STATS),
+        sizeof(FSP_RING_ATTACH_IN));
     return 0;
 }

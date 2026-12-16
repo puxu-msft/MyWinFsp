@@ -1,7 +1,7 @@
 /**
  * @file dll/ring.c
  *
- * [长期有效] FSP-Ring v1.2 用户态多队列 SPSC 客户端（FastIo 2 跳内联完成 + 合并 WAIT_SQ）。
+ * [长期有效] FSP-Ring v1.3 用户态混合 Pull 客户端（共享 SQ 批量拉取 + 每工作线程独立 CQ/Slot + LIFO 热工作线程唤醒）。
  * 遵循 WinFsp DLL 零 CRT 规范（仅用 MemAlloc/MemFree/Win32 API，单函数栈 < 4 KiB）。
  */
 
@@ -15,7 +15,6 @@ typedef __declspec(align(64)) struct _FSP_RING_USER_QUEUE
     UINT32 QueueId;
     UINT32 Pad0;
 
-    HANDLE UserWakeEvent;
     HANDLE PumpThread;
 
     UINT64 QueueBaseOffset;
@@ -460,6 +459,16 @@ exit_loop:
         Client->VolumeHandle,
         Queue->QueueId,
         FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
+    /* RING2D-07：若非正常停机导致单泵提前退出，立即通知其余工作线程排空，避免会话静默半瘫 */
+    if (0 == InterlockedCompareExchange(&Client->StopRequested, 0, 0) &&
+        FSP_RING_STATE_ACTIVE == ReadAcquire(&Queue->Header->KernelState))
+    {
+        InterlockedExchange(&Client->StopRequested, 1);
+        (VOID)FspRingFastDoorbellCall(
+            Client->VolumeHandle,
+            FSP_RING_QUEUE_ALL,
+            FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | FSP_RING_DOORBELL_FLAG_ALL_QUEUES);
+    }
     return 0;
 }
 
@@ -521,14 +530,6 @@ FSP_API NTSTATUS FspRingClientCreate(
     {
         Client->Queues[q].Client = Client;
         Client->Queues[q].QueueId = q;
-        Client->Queues[q].UserWakeEvent = CreateEventW(0, FALSE, FALSE, 0);
-        if (0 == Client->Queues[q].UserWakeEvent)
-        {
-            NTSTATUS Err = FspNtStatusFromWin32(GetLastError());
-            FspRingClientDelete(Client);
-            return Err;
-        }
-        In.UserWakeEventHandles[q] = (UINT64)(UINT_PTR)Client->Queues[q].UserWakeEvent;
     }
 
     In.Version = FSP_RING_PROTOCOL_VERSION;
@@ -538,6 +539,7 @@ FSP_API NTSTATUS FspRingClientCreate(
     In.CqDepth = (0 != Config) ? Config->CqDepth : 0;
     In.SmallSlotCount = (0 != Config) ? Config->SmallSlotCount : 0;
     In.LargeSlotCount = (0 != Config) ? Config->LargeSlotCount : 0;
+    In.MaxPullBatch = (0 != Config) ? Config->MaxPullBatch : 0;
 
     if (0 != Config)
         Client->FaultInjectBadCqe = (LONG)Config->FaultInjectBadCqe;
@@ -650,14 +652,6 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
             0, 0, 0);
 
         InterlockedExchange(&Client->StopRequested, 1);
-        if (0 != Client->Queues)
-        {
-            for (UINT32 q = 0; q < Client->QueueCount; q++)
-            {
-                if (0 != Client->Queues[q].UserWakeEvent)
-                    SetEvent(Client->Queues[q].UserWakeEvent);
-            }
-        }
     }
 
     if (0 != Client->Queues)
@@ -666,7 +660,7 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
         {
             if (0 != Client->Queues[q].PumpThread)
             {
-                WaitForSingleObject(Client->Queues[q].PumpThread, INFINITE);
+                WaitForSingleObject(Client->Queues[q].PumpThread, 15000);
                 CloseHandle(Client->Queues[q].PumpThread);
                 Client->Queues[q].PumpThread = 0;
             }
@@ -726,11 +720,6 @@ FSP_API VOID FspRingClientDelete(FSP_RING_CLIENT *Client)
 
     if (0 != Client->Queues)
     {
-        for (UINT32 q = 0; q < Client->QueueCount; q++)
-        {
-            if (0 != Client->Queues[q].UserWakeEvent)
-                CloseHandle(Client->Queues[q].UserWakeEvent);
-        }
         MemFree(Client->QueuesRaw);
         Client->QueuesRaw = 0;
         Client->Queues = 0;

@@ -85,10 +85,16 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
         {
             if (0 == wcscmp(argp[0], L"--ring"))
                 EnableRing = TRUE;
-            else if (0 == wcscmp(argp[0], L"--ring-queues"))
+            else if (0 == wcscmp(argp[0], L"--ring-queues") || 0 == wcscmp(argp[0], L"--ring-workers"))
                 argtol(RingConfig.QueueCount);
             else if (0 == wcsncmp(argp[0], L"--ring-queues=", 14))
                 RingConfig.QueueCount = wcstol_deflt(argp[0] + 14, RingConfig.QueueCount);
+            else if (0 == wcsncmp(argp[0], L"--ring-workers=", 15))
+                RingConfig.QueueCount = wcstol_deflt(argp[0] + 15, RingConfig.QueueCount);
+            else if (0 == wcscmp(argp[0], L"--ring-batch"))
+                argtol(RingConfig.MaxPullBatch);
+            else if (0 == wcsncmp(argp[0], L"--ring-batch=", 13))
+                RingConfig.MaxPullBatch = wcstol_deflt(argp[0] + 13, RingConfig.MaxPullBatch);
             else if (0 == wcscmp(argp[0], L"--ring-depth"))
             {
                 ULONG Depth = 0;

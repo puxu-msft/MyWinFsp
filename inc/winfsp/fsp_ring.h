@@ -27,7 +27,7 @@ extern "C" {
 
 /* 协议魔数与版本号 */
 #define FSP_RING_MAGIC                  0x52505346U /* 'FSPR' (little-endian) */
-#define FSP_RING_PROTOCOL_VERSION       0x00010002U /* v1.2 (multi-queue + FastIo 2-hop inline + WAIT_SQ) */
+#define FSP_RING_PROTOCOL_VERSION       0x00010003U /* v1.3 (Pull Shared SQ + LIFO Hot Worker Wakeup + Per-Worker CQ/Slot) */
 
 /* FSP-Ring v1 控制面 IOCTL（仅用于已创建卷的控制句柄 FileObject->FsContext2） */
 #define FSP_IOCTL_RING_QUERY_CAPS       \
@@ -46,6 +46,8 @@ extern "C" {
 #define FSP_RING_CAP_DIAG_COUNTERS      0x00000008U
 #define FSP_RING_CAP_MULTI_QUEUE        0x00000010U
 #define FSP_RING_CAP_FASTIO_INLINE      0x00000020U
+#define FSP_RING_CAP_PULL_SHARED_SQ     0x00000040U
+#define FSP_RING_CAP_LIFO_WAKEUP        0x00000080U
 
 /* 队列与槽位规格常量 */
 #define FSP_RING_CACHELINE_SIZE         64U
@@ -58,6 +60,9 @@ extern "C" {
 #define FSP_RING_DEFAULT_QUEUES         4U
 #define FSP_RING_QUEUE_ALL              0xFFFFFFFFU
 #define FSP_RING_MAX_SECTION_SIZE       (128ULL * 1024ULL * 1024ULL)
+
+#define FSP_RING_DEFAULT_PULL_BATCH     8U
+#define FSP_RING_MAX_PULL_BATCH         8U
 
 #define FSP_RING_MIN_QUEUE_DEPTH        16U
 #define FSP_RING_MAX_QUEUE_DEPTH        1024U
@@ -108,12 +113,14 @@ extern "C" {
 #define FSP_RING_DOORBELL_FLAG_DRAIN_CQ      0x00000002U
 #define FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST 0x00000004U /* 诊断/故障注入：测试发布后单条目取消并等待匹配 CQE 归还槽位 */
 #define FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN   0x00000008U /* 优雅停机阶段 1：置 DRAINING、停发布并唤醒用户泵退出，不解除映射 */
-#define FSP_RING_DOORBELL_FLAG_WAIT_SQ       0x00000010U /* 检查/排空本队列 CQ 后复检 SQ；仅确实为空时以有界超时等待本队列 UserWakeEvent（每队列单等待者） */
-#define FSP_RING_DOORBELL_FLAG_ALL_QUEUES    0x00000020U /* 作用于全部活跃队列（与 WAIT_SQ 互斥） */
+#define FSP_RING_DOORBELL_FLAG_WAIT_SQ       0x00000010U /* 排空本工作线程 CQ 后从共享 SQ 批量拉取；仅共享队列确实为空时按 LIFO 休眠等待 */
+#define FSP_RING_DOORBELL_FLAG_ALL_QUEUES    0x00000020U /* 作用于全部活跃工作线程（与 WAIT_SQ / PULL_SQ 互斥） */
+#define FSP_RING_DOORBELL_FLAG_PULL_SQ       0x00000040U /* 非阻塞从共享 SQ 为本工作线程批量拉取可用 SQE（不进入休眠） */
 #define FSP_RING_DOORBELL_VALID_FLAGS        \
     (FSP_RING_DOORBELL_FLAG_WAKE | FSP_RING_DOORBELL_FLAG_DRAIN_CQ | \
      FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST | FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | \
-     FSP_RING_DOORBELL_FLAG_WAIT_SQ | FSP_RING_DOORBELL_FLAG_ALL_QUEUES)
+     FSP_RING_DOORBELL_FLAG_WAIT_SQ | FSP_RING_DOORBELL_FLAG_ALL_QUEUES | \
+     FSP_RING_DOORBELL_FLAG_PULL_SQ)
 
 /* RequestId 编码：(Epoch:16 << 48) | (QueueId:8 << 40) | (Generation:24 << 16) | (SlotIndex:16) */
 static __inline UINT64 FspRingMakeRequestId(UINT32 Epoch, UINT32 QueueId, UINT32 Generation, UINT32 SlotIndex)
@@ -384,22 +391,21 @@ typedef struct _FSP_RING_CAPS
 FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_CAPS) == 56,
     "FSP_RING_CAPS must be exactly 56 bytes.");
 
-/* FSP_IOCTL_RING_ATTACH 输入 */
+/* FSP_IOCTL_RING_ATTACH 输入（v1.3：内核私有 LIFO 唤醒事件，零用户态事件句柄暴露） */
 typedef struct _FSP_RING_ATTACH_IN
 {
     UINT32 Version;
     UINT32 Flags;
-    UINT32 QueueCount;          /* 0 = 默认队列数 (4)，1..FSP_RING_MAX_QUEUES */
-    UINT32 SqDepth;             /* 每队列 SQ 深度 */
-    UINT32 CqDepth;             /* 每队列 CQ 深度 */
-    UINT32 SmallSlotCount;      /* 每队列 64 KiB 槽数（0 = 按队列数自动默认） */
-    UINT32 LargeSlotCount;      /* 每队列 1 MiB 槽数（0 = 按队列数自动默认） */
-    UINT32 Reserved0;
-    UINT64 UserWakeEventHandles[FSP_RING_MAX_QUEUES]; /* 每队列独立自动复位唤醒事件 [0..QueueCount-1] */
+    UINT32 QueueCount;          /* 0 = 默认工作线程数 (4)，1..FSP_RING_MAX_QUEUES */
+    UINT32 SqDepth;             /* 每工作线程私有 SQ 深度 */
+    UINT32 CqDepth;             /* 每工作线程私有 CQ 深度 */
+    UINT32 SmallSlotCount;      /* 每工作线程 64 KiB 槽数（0 = 默认 64） */
+    UINT32 LargeSlotCount;      /* 每工作线程 1 MiB 槽数（0 = 默认 4） */
+    UINT32 MaxPullBatch;        /* 单次拉取最大批条数（0 = 默认 8，1..FSP_RING_MAX_PULL_BATCH） */
 } FSP_RING_ATTACH_IN;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 160,
-    "FSP_RING_ATTACH_IN must be exactly 160 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 32,
+    "FSP_RING_ATTACH_IN must be exactly 32 bytes.");
 
 /* FSP_IOCTL_RING_ATTACH 输出 */
 typedef struct _FSP_RING_ATTACH_OUT
@@ -433,7 +439,7 @@ typedef struct _FSP_RING_DOORBELL_IN
 {
     UINT32 Flags;
     UINT32 QueueId;             /* 目标队列 ID (0..QueueCount-1)，或配合 ALL_QUEUES 传 FSP_RING_QUEUE_ALL */
-    UINT32 TimeoutMs;           /* WAIT_SQ 等待超时毫秒（0 = INFINITE） */
+    UINT32 TimeoutMs;           /* WAIT_SQ 等待超时毫秒（0 = 默认 1000 ms，上限 1000 ms） */
     UINT32 Reserved0;
 } FSP_RING_DOORBELL_IN;
 
