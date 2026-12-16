@@ -2187,6 +2187,7 @@ FSP_API PWSTR FspSxsIdent(VOID);
 typedef struct _FSP_RING_CLIENT FSP_RING_CLIENT;
 typedef struct _FSP_RING_CLIENT_CONFIG
 {
+    UINT32 QueueCount;
     UINT32 SqDepth;
     UINT32 CqDepth;
     UINT32 SmallSlotCount;

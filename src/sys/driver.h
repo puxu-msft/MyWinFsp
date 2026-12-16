@@ -1250,11 +1250,17 @@ typedef struct
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY NotifyList;
     FSP_STATISTICS *Statistics;
-    /* FSP-Ring v1 会话状态（RingLock 原子保护 RingSession 与 rundown 获取 / RingAttaching 预约） */
+    /* FSP-Ring v1 会话状态（RingLock 仅用于控制面 ATTACH/DETACH 预约与摘取；热路径经每核 Cache-Aware Rundown 无锁访问） */
     HANDLE VolumeOwnerProcessId;
     KSPIN_LOCK RingLock;
     struct _FSP_RING_SESSION * volatile RingSession;
+    PEX_RUNDOWN_REF_CACHE_AWARE RingPublishRundown;
+    PEX_RUNDOWN_REF_CACHE_AWARE RingDoorbellRundown;
+    KEVENT RingDetachDoneEvent;
     BOOLEAN RingAttaching;
+    BOOLEAN RingDetaching;
+    BOOLEAN RingStopped;
+    BOOLEAN RingRundownNeedsReinit;
     UINT32 RingEpochSeq;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;
@@ -1265,6 +1271,13 @@ BOOLEAN FspRingTryPostIrp(
     PIRP Irp,
     BOOLEAN BestEffort,
     NTSTATUS *PResult);
+BOOLEAN FspRingFastDoorbell(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength,
+    PIO_STATUS_BLOCK IoStatus);
 NTSTATUS FspRingDeviceControl(
     PDEVICE_OBJECT FsctlDeviceObject,
     PIRP Irp,
@@ -1275,6 +1288,8 @@ VOID FspRingVolumeStop(
 VOID FspRingVolumeDetach(
     PDEVICE_OBJECT FsvolDeviceObject,
     BOOLEAN CancelIrps);
+VOID FspRingVolumeFini(
+    PDEVICE_OBJECT FsvolDeviceObject);
 typedef struct
 {
     /* read-only after creation (and insertion in the ContextTable) */

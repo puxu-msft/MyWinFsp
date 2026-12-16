@@ -27,7 +27,7 @@ extern "C" {
 
 /* 协议魔数与版本号 */
 #define FSP_RING_MAGIC                  0x52505346U /* 'FSPR' (little-endian) */
-#define FSP_RING_PROTOCOL_VERSION       0x00010001U /* v1.1 (5-cacheline header) */
+#define FSP_RING_PROTOCOL_VERSION       0x00010002U /* v1.2 (multi-queue + FastIo 2-hop inline + WAIT_SQ) */
 
 /* FSP-Ring v1 控制面 IOCTL（仅用于已创建卷的控制句柄 FileObject->FsContext2） */
 #define FSP_IOCTL_RING_QUERY_CAPS       \
@@ -44,12 +44,20 @@ extern "C" {
 #define FSP_RING_CAP_LARGE_SLOTS        0x00000002U
 #define FSP_RING_CAP_EVENT_DOORBELL     0x00000004U
 #define FSP_RING_CAP_DIAG_COUNTERS      0x00000008U
+#define FSP_RING_CAP_MULTI_QUEUE        0x00000010U
+#define FSP_RING_CAP_FASTIO_INLINE      0x00000020U
 
 /* 队列与槽位规格常量 */
 #define FSP_RING_CACHELINE_SIZE         64U
 #define FSP_RING_PAGE_SIZE              4096U
 #define FSP_RING_HEADER_OFFSET          0U
 #define FSP_RING_STATS_OFFSET           384U
+
+#define FSP_RING_MIN_QUEUES             1U
+#define FSP_RING_MAX_QUEUES             16U
+#define FSP_RING_DEFAULT_QUEUES         4U
+#define FSP_RING_QUEUE_ALL              0xFFFFFFFFU
+#define FSP_RING_MAX_SECTION_SIZE       (128ULL * 1024ULL * 1024ULL)
 
 #define FSP_RING_MIN_QUEUE_DEPTH        16U
 #define FSP_RING_MAX_QUEUE_DEPTH        1024U
@@ -65,7 +73,7 @@ extern "C" {
 
 #define FSP_RING_MIN_LARGE_SLOTS        1U
 #define FSP_RING_MAX_LARGE_SLOTS        32U
-#define FSP_RING_DEFAULT_LARGE_SLOTS    8U
+#define FSP_RING_DEFAULT_LARGE_SLOTS    4U
 
 #define FSP_RING_SLOT_NONE              0xFFFFFFFFU
 
@@ -100,13 +108,20 @@ extern "C" {
 #define FSP_RING_DOORBELL_FLAG_DRAIN_CQ      0x00000002U
 #define FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST 0x00000004U /* 诊断/故障注入：测试发布后单条目取消并等待匹配 CQE 归还槽位 */
 #define FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN   0x00000008U /* 优雅停机阶段 1：置 DRAINING、停发布并唤醒用户泵退出，不解除映射 */
+#define FSP_RING_DOORBELL_FLAG_WAIT_SQ       0x00000010U /* 检查/排空本队列 CQ 后复检 SQ；仅确实为空时以有界超时等待本队列 UserWakeEvent（每队列单等待者） */
+#define FSP_RING_DOORBELL_FLAG_ALL_QUEUES    0x00000020U /* 作用于全部活跃队列（与 WAIT_SQ 互斥） */
+#define FSP_RING_DOORBELL_VALID_FLAGS        \
+    (FSP_RING_DOORBELL_FLAG_WAKE | FSP_RING_DOORBELL_FLAG_DRAIN_CQ | \
+     FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST | FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | \
+     FSP_RING_DOORBELL_FLAG_WAIT_SQ | FSP_RING_DOORBELL_FLAG_ALL_QUEUES)
 
-/* RequestId 编码：(Epoch:16 << 48) | (Generation:24 << 24) | (SlotIndex:24) */
-static __inline UINT64 FspRingMakeRequestId(UINT32 Epoch, UINT32 Generation, UINT32 SlotIndex)
+/* RequestId 编码：(Epoch:16 << 48) | (QueueId:8 << 40) | (Generation:24 << 16) | (SlotIndex:16) */
+static __inline UINT64 FspRingMakeRequestId(UINT32 Epoch, UINT32 QueueId, UINT32 Generation, UINT32 SlotIndex)
 {
     return (((UINT64)(Epoch & 0xFFFFU)) << 48) |
-           (((UINT64)(Generation & 0xFFFFFFU)) << 24) |
-           ((UINT64)(SlotIndex & 0xFFFFFFU));
+           (((UINT64)(QueueId & 0xFFU)) << 40) |
+           (((UINT64)(Generation & 0xFFFFFFU)) << 16) |
+           ((UINT64)(SlotIndex & 0xFFFFU));
 }
 
 static __inline UINT32 FspRingRequestIdEpoch(UINT64 RequestId)
@@ -114,14 +129,19 @@ static __inline UINT32 FspRingRequestIdEpoch(UINT64 RequestId)
     return (UINT32)((RequestId >> 48) & 0xFFFFU);
 }
 
+static __inline UINT32 FspRingRequestIdQueue(UINT64 RequestId)
+{
+    return (UINT32)((RequestId >> 40) & 0xFFU);
+}
+
 static __inline UINT32 FspRingRequestIdGeneration(UINT64 RequestId)
 {
-    return (UINT32)((RequestId >> 24) & 0xFFFFFFU);
+    return (UINT32)((RequestId >> 16) & 0xFFFFFFU);
 }
 
 static __inline UINT32 FspRingRequestIdSlot(UINT64 RequestId)
 {
-    return (UINT32)(RequestId & 0xFFFFFFU);
+    return (UINT32)(RequestId & 0xFFFFU);
 }
 
 #pragma warning(push)
@@ -194,7 +214,7 @@ FSP_RING_STATIC_ASSERT(FSP_RING_STATS_OFFSET >= sizeof(FSP_RING_QUEUE_HEADER) &&
     "FSP_RING_STATS_OFFSET must sit on its own 64B cache line after header.");
 
 /**
- * 可观测统计快照（位于共享区 Page 0 偏移 0x100，并由内核私有副本定期镜像）。
+ * 可观测统计快照（汇总全部队列，同时保留每队列路由计数 QueueRouted[0..QueueCount-1]）。
  */
 typedef struct _FSP_RING_STATS
 {
@@ -206,19 +226,23 @@ typedef struct _FSP_RING_STATS
     UINT64 RingCancelled;
     UINT64 FallbackCount;
     UINT64 DoorbellCalls;
+    UINT64 FastIoDoorbellCalls;
     UINT64 SlotExhausted;
     UINT64 StaleCqeDropped;
     UINT64 InvalidCqeDropped;
     UINT64 UserWakeupsSignaled;
     UINT64 KernelWakeupsSignaled;
+    UINT64 QueueRouted[FSP_RING_MAX_QUEUES];
     UINT32 ActiveInflight;
     UINT32 SmallSlotsInUse;
     UINT32 LargeSlotsInUse;
-    UINT32 Reserved0;
+    UINT32 QueueCount;
 } FSP_RING_STATS;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_STATS) == 120,
-    "FSP_RING_STATS must be exactly 120 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_STATS) == 256,
+    "FSP_RING_STATS must be exactly 256 bytes.");
+FSP_RING_STATIC_ASSERT(FSP_RING_STATS_OFFSET + sizeof(FSP_RING_STATS) <= FSP_RING_PAGE_SIZE,
+    "FSP_RING_STATS must fit inside Page 0.");
 
 /**
  * 固定宽度 128 B 提交队列项（Kernel -> User）。
@@ -344,6 +368,7 @@ typedef struct _FSP_RING_CAPS
     UINT32 Version;
     UINT32 Capabilities;
     UINT32 MaxQueues;
+    UINT32 DefaultQueues;
     UINT32 MinQueueDepth;
     UINT32 MaxQueueDepth;
     UINT32 DefaultQueueDepth;
@@ -354,7 +379,6 @@ typedef struct _FSP_RING_CAPS
     UINT32 MaxLargeSlots;
     UINT32 DefaultLargeSlots;
     UINT32 MaxPayloadSize;
-    UINT32 Reserved0;
 } FSP_RING_CAPS;
 
 FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_CAPS) == 56,
@@ -365,30 +389,34 @@ typedef struct _FSP_RING_ATTACH_IN
 {
     UINT32 Version;
     UINT32 Flags;
-    UINT32 SqDepth;
-    UINT32 CqDepth;
-    UINT32 SmallSlotCount;
-    UINT32 LargeSlotCount;
-    UINT64 UserWakeEventHandle;
-    UINT64 KernelDoorbellEventHandle;
+    UINT32 QueueCount;          /* 0 = 默认队列数 (4)，1..FSP_RING_MAX_QUEUES */
+    UINT32 SqDepth;             /* 每队列 SQ 深度 */
+    UINT32 CqDepth;             /* 每队列 CQ 深度 */
+    UINT32 SmallSlotCount;      /* 每队列 64 KiB 槽数（0 = 按队列数自动默认） */
+    UINT32 LargeSlotCount;      /* 每队列 1 MiB 槽数（0 = 按队列数自动默认） */
+    UINT32 Reserved0;
+    UINT64 UserWakeEventHandles[FSP_RING_MAX_QUEUES]; /* 每队列独立自动复位唤醒事件 [0..QueueCount-1] */
 } FSP_RING_ATTACH_IN;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 40,
-    "FSP_RING_ATTACH_IN must be exactly 40 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 160,
+    "FSP_RING_ATTACH_IN must be exactly 160 bytes.");
 
 /* FSP_IOCTL_RING_ATTACH 输出 */
 typedef struct _FSP_RING_ATTACH_OUT
 {
     UINT32 Version;
     UINT32 Epoch;
+    UINT32 QueueCount;
+    UINT32 Reserved0;
     UINT64 SectionSize;
+    UINT64 QueueStride;         /* 相邻队列在 Section 内的字节步长（页对齐） */
     UINT64 UserMappingAddress;
-    UINT64 HeaderOffset;
-    UINT64 StatsOffset;
-    UINT64 SqOffset;
-    UINT64 CqOffset;
-    UINT64 SmallSlotsOffset;
-    UINT64 LargeSlotsOffset;
+    UINT64 HeaderOffset;        /* 相对每队列基址 (q * QueueStride) 的偏移 */
+    UINT64 StatsOffset;         /* 相对每队列基址的偏移 */
+    UINT64 SqOffset;            /* 相对每队列基址的偏移 */
+    UINT64 CqOffset;            /* 相对每队列基址的偏移 */
+    UINT64 SmallSlotsOffset;    /* 相对每队列基址的偏移 */
+    UINT64 LargeSlotsOffset;    /* 相对每队列基址的偏移 */
     UINT32 SqCapacity;
     UINT32 CqCapacity;
     UINT32 SmallSlotCount;
@@ -397,29 +425,31 @@ typedef struct _FSP_RING_ATTACH_OUT
     UINT32 LargeSlotSize;
 } FSP_RING_ATTACH_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_OUT) == 96,
-    "FSP_RING_ATTACH_OUT must be exactly 96 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_OUT) == 112,
+    "FSP_RING_ATTACH_OUT must be exactly 112 bytes.");
 
 /* FSP_IOCTL_RING_DOORBELL 输入 */
 typedef struct _FSP_RING_DOORBELL_IN
 {
     UINT32 Flags;
+    UINT32 QueueId;             /* 目标队列 ID (0..QueueCount-1)，或配合 ALL_QUEUES 传 FSP_RING_QUEUE_ALL */
+    UINT32 TimeoutMs;           /* WAIT_SQ 等待超时毫秒（0 = INFINITE） */
     UINT32 Reserved0;
 } FSP_RING_DOORBELL_IN;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_IN) == 8,
-    "FSP_RING_DOORBELL_IN must be exactly 8 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_IN) == 16,
+    "FSP_RING_DOORBELL_IN must be exactly 16 bytes.");
 
 /* FSP_IOCTL_RING_DOORBELL 输出 */
 typedef struct _FSP_RING_DOORBELL_OUT
 {
     LONG KernelState;
-    UINT32 Reserved0;
+    UINT32 QueueCount;
     FSP_RING_STATS Stats;
 } FSP_RING_DOORBELL_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_OUT) == 128,
-    "FSP_RING_DOORBELL_OUT must be exactly 128 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_OUT) == 264,
+    "FSP_RING_DOORBELL_OUT must be exactly 264 bytes.");
 
 /* FSP_IOCTL_RING_DETACH 输出 */
 typedef struct _FSP_RING_DETACH_OUT
@@ -427,8 +457,8 @@ typedef struct _FSP_RING_DETACH_OUT
     FSP_RING_STATS Stats;
 } FSP_RING_DETACH_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DETACH_OUT) == 120,
-    "FSP_RING_DETACH_OUT must be exactly 120 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DETACH_OUT) == 256,
+    "FSP_RING_DETACH_OUT must be exactly 256 bytes.");
 
 #pragma warning(pop)
 

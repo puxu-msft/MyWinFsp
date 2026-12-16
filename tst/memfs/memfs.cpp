@@ -2538,10 +2538,11 @@ NTSTATUS MemfsCreateFunnel(
 static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
 {
     FspServiceLog(EVENTLOG_INFORMATION_TYPE,
-        L"FSP-Ring stats: Routed=%llu (Read=%llu Write=%llu QueryInfo=%llu) "
-        L"Completions=%llu Cancelled=%llu Fallback=%llu Doorbell=%llu "
+        L"FSP-Ring stats: Queues=%lu Routed=%llu (Read=%llu Write=%llu QueryInfo=%llu) "
+        L"Completions=%llu Cancelled=%llu Fallback=%llu Doorbell=%llu (FastIo=%llu) "
         L"SlotExhausted=%llu StaleCqe=%llu InvalidCqe=%llu "
         L"ActiveInflight=%lu SmallInUse=%lu LargeInUse=%lu",
+        (unsigned long)Stats->QueueCount,
         (unsigned long long)Stats->RingRequestsRouted,
         (unsigned long long)Stats->ReadRequestsRouted,
         (unsigned long long)Stats->WriteRequestsRouted,
@@ -2550,6 +2551,7 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         (unsigned long long)Stats->RingCancelled,
         (unsigned long long)Stats->FallbackCount,
         (unsigned long long)Stats->DoorbellCalls,
+        (unsigned long long)Stats->FastIoDoorbellCalls,
         (unsigned long long)Stats->SlotExhausted,
         (unsigned long long)Stats->StaleCqeDropped,
         (unsigned long long)Stats->InvalidCqeDropped,
@@ -2560,9 +2562,25 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
     if (0 == Memfs->RingStatsPath || L'\0' == Memfs->RingStatsPath[0])
         return;
 
-    char JsonBuf[1024];
+    UINT32 QCount = Stats->QueueCount;
+    if (QCount > FSP_RING_MAX_QUEUES)
+        QCount = FSP_RING_MAX_QUEUES;
+
+    char QueueJson[512];
+    int QPos = 0;
+    QPos += snprintf(QueueJson + QPos, sizeof(QueueJson) - (size_t)QPos, "[");
+    for (UINT32 q = 0; q < QCount && QPos < (int)sizeof(QueueJson) - 32; q++)
+    {
+        QPos += snprintf(QueueJson + QPos, sizeof(QueueJson) - (size_t)QPos,
+            "%s%llu", (q > 0) ? ", " : "", (unsigned long long)Stats->QueueRouted[q]);
+    }
+    snprintf(QueueJson + QPos, sizeof(QueueJson) - (size_t)QPos, "]");
+
+    char JsonBuf[2048];
     int Len = snprintf(JsonBuf, sizeof(JsonBuf),
         "{\n"
+        "  \"QueueCount\": %lu,\n"
+        "  \"QueueRouted\": %s,\n"
         "  \"RingRequestsRouted\": %llu,\n"
         "  \"ReadRequestsRouted\": %llu,\n"
         "  \"WriteRequestsRouted\": %llu,\n"
@@ -2571,6 +2589,7 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         "  \"RingCancelled\": %llu,\n"
         "  \"FallbackCount\": %llu,\n"
         "  \"DoorbellCalls\": %llu,\n"
+        "  \"FastIoDoorbellCalls\": %llu,\n"
         "  \"SlotExhausted\": %llu,\n"
         "  \"StaleCqeDropped\": %llu,\n"
         "  \"InvalidCqeDropped\": %llu,\n"
@@ -2580,6 +2599,8 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         "  \"SmallSlotsInUse\": %lu,\n"
         "  \"LargeSlotsInUse\": %lu\n"
         "}\n",
+        (unsigned long)Stats->QueueCount,
+        QueueJson,
         (unsigned long long)Stats->RingRequestsRouted,
         (unsigned long long)Stats->ReadRequestsRouted,
         (unsigned long long)Stats->WriteRequestsRouted,
@@ -2588,6 +2609,7 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         (unsigned long long)Stats->RingCancelled,
         (unsigned long long)Stats->FallbackCount,
         (unsigned long long)Stats->DoorbellCalls,
+        (unsigned long long)Stats->FastIoDoorbellCalls,
         (unsigned long long)Stats->SlotExhausted,
         (unsigned long long)Stats->StaleCqeDropped,
         (unsigned long long)Stats->InvalidCqeDropped,

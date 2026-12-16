@@ -1,16 +1,20 @@
 /**
  * @file sys/ring.c
  *
- * [长期有效] FSP-Ring v1 内核态共享内存 SPSC 传输实现（2B 最小 PoC 切片）。
+ * [长期有效] FSP-Ring v1.2 内核态共享内存多队列 SPSC + FastIo 2 跳内联完成传输实现（批次 2C）。
  *
  * 硬不变式摘要：
- *   - RING-01: 内核私有 FSP_RING_SESSION 保存权威元数据；CQE 整条单次拷贝到栈后验证，绝不 Double-Fetch。
- *   - RING-02: StateAndGen 单字原子 CAS 保障 IRP 唯一终结；DataSlot 仅在最终完成/取消后归还。
+ *   - RING-01: 内核私有 FSP_RING_SESSION / FSP_RING_QUEUE 保存权威元数据与 PublishedSqTail；
+ *              CQE 批量单次快照复制到内核栈后逐字段校验（含 Epoch/QueueId/Gen/Slot/保留位），绝不 Double-Fetch。
+ *   - RING-02: StateAndGen 单字原子 CAS + CANCELING 独占过渡态 + 代际绑定 CqeReturnedGen 保障 IRP 唯一终结
+ *              与 DataSlot 安全归还。
  *   - RING-03: 单一驱动自有 Section + 锁定 MDL (MdlMappingNoExecute, PAGE_READWRITE)；
- *              OwnerProcess 纳入泵线程等待列表，支持带重复句柄场景下强杀进程毫秒级自动回收。
- *   - RING-04: 严格 SPSC + 双边屏障睡眠协议（NeedsWakeup -> KeMemoryBarrier -> 复查谓词 -> Wait）。
+ *              卷级每核 Cache-Aware Rundown (PublishRundown + DoorbellRundown) 替代热路径全局自旋锁；
+ *              轻量 ProcessWatchdog 线程零热路径开销监测 OwnerProcess 终止与 FAULTED，支持重复句柄强杀毫秒级回收。
+ *   - RING-04: 每队列 1:1 独立 SPSC（独立 5-CL 环头、Sq/Cq、Small/Large 槽池、SqLock/CqLock/PoolLock/BackpressureCsq/
+ *              UserWakeEvent 与热路径计数器），配合 FastIo 同步内联 CQ 收割 + 合并 WAIT_SQ 消除第 3 跳与 IRP 分配。
  *   - RING-08: 仅路由 Read / Write (<= 1 MiB) / QueryInformation；其余与未附着时零开销走既有 IOQ。
- *   - RING-12: 全部内核分配使用 FspAllocNonPaged (POOL_NX_OPTIN / DrvRtPoolNxOptIn)，全版本兼容 HVCI。
+ *   - RING-12: 全部内核分配使用 NonPagedPoolNx / FspAllocNonPaged，全版本兼容 HVCI。
  */
 
 #include <sys/driver.h>
@@ -28,7 +32,7 @@
 #define FSP_RING_ENTRY_CANCELING            4U /* 取消独占过渡态：摘取并唯一终结 IRP，禁止并发归槽（RINGPOC-02） */
 #define FSP_RING_ENTRY_CANCELED_WAIT_CQE    5U /* 已终结 IRP，仅保留 DataSlot 等待匹配迟到 CQE 归还 */
 
-#define FSP_RING_SHORT_SPIN_ITERS           48U
+#define FSP_RING_CQ_DRAIN_BATCH             8U /* 单批在 CqLock 下弹出 8 * 128 B = 1 KiB 至内核栈，锁外 PASSIVE 完成 */
 
 typedef struct _FSP_RING_INFLIGHT_ENTRY
 {
@@ -45,6 +49,71 @@ typedef struct _FSP_RING_INFLIGHT_ENTRY
     PIRP Irp;
 } FSP_RING_INFLIGHT_ENTRY;
 
+typedef __declspec(align(64)) struct _FSP_RING_QUEUE
+{
+    UINT32 QueueId;
+    UINT32 Pad0;
+    UINT64 QueueBaseOffset;
+    UINT64 SmallSlotsBaseOffset;
+    UINT64 LargeSlotsBaseOffset;
+
+    /* 共享区本队列内核指针（指向锁定非分页系统映射） */
+    FSP_RING_QUEUE_HEADER *Header;
+    FSP_RING_SQE *SqEntries;
+    FSP_RING_CQE *CqEntries;
+
+    /* SQ 写入串行化与内核私有权威游标 */
+    KSPIN_LOCK SqLock;
+    UINT32 LocalSqTail;
+    volatile LONG PublishedSqTail;
+    UINT32 LastSeenSqHead;
+
+    /* CQ 弹出串行化（仅弹出快照至栈，绝不持锁调用 IoCompleteRequest） */
+    KSPIN_LOCK CqLock;
+    UINT32 LocalCqHead;
+    UINT32 LastSeenCqTail;
+
+    /* 本队列独立 O(1) 资源池（Inflight / SmallSlot / LargeSlot） */
+    KSPIN_LOCK PoolLock;
+    FSP_RING_INFLIGHT_ENTRY *Inflight;
+    UINT32 *FreeInflightStack;
+    UINT32 FreeInflightTop;
+    UINT32 *FreeSmallStack;
+    UINT32 FreeSmallTop;
+    UINT32 *FreeLargeStack;
+    UINT32 FreeLargeTop;
+
+    /* 本队列独立可取消回压队列 */
+    KSPIN_LOCK BackpressureLock;
+    LIST_ENTRY BackpressureList;
+    IO_CSQ BackpressureCsq;
+    volatile LONG BackpressureCount;
+    BOOLEAN BackpressureStopped;
+
+    /* 本队列独立唤醒/停机事件对象 */
+    PKEVENT UserWakeEvent;
+    KEVENT StopWaitEvent;
+    volatile LONG WaitSqActive;
+    volatile LONG SlotReleaseSeq;
+    BOOLEAN Initialized;
+
+    /* 本队列独立热路径可观测计数器（避免跨队列 Cache Line False Sharing） */
+    volatile LONG64 RingRequestsRouted;
+    volatile LONG64 ReadRequestsRouted;
+    volatile LONG64 WriteRequestsRouted;
+    volatile LONG64 QueryInfoRequestsRouted;
+    volatile LONG64 RingCompletions;
+    volatile LONG64 RingCancelled;
+    volatile LONG64 DoorbellCalls;
+    volatile LONG64 FastIoDoorbellCalls;
+    volatile LONG64 SlotExhausted;
+    volatile LONG64 StaleCqeDropped;
+    volatile LONG64 InvalidCqeDropped;
+    volatile LONG64 UserWakeupsSignaled;
+    volatile LONG64 KernelWakeupsSignaled;
+    volatile LONG ActiveInflight;
+} FSP_RING_QUEUE;
+
 typedef struct _FSP_RING_SESSION
 {
     PDEVICE_OBJECT FsvolDeviceObject;
@@ -54,15 +123,12 @@ typedef struct _FSP_RING_SESSION
     /* 显式会话对象引用计数（初值 1 归属卷绑定；异步工作项额外持有 1；归零才 FspFree） */
     volatile LONG SessionRefCount;
 
-    /* 会话状态与发布者排空保护 */
+    /* 会话状态 */
     volatile LONG State;
     volatile LONG Faulted;
     volatile LONG StopRequested;
     volatile LONG ProcessExited;
-    volatile LONG RundownOnce;
     volatile LONG AsyncCleanupQueued;
-    KEVENT RundownDoneEvent;
-    EX_RUNDOWN_REF PublishRundown;
 
     /* 预分配嵌入式异步清理工作项（RINGPOC-04，进程死亡路径零动态分配） */
     WORK_QUEUE_ITEM AsyncCleanupWorkItem;
@@ -77,6 +143,7 @@ typedef struct _FSP_RING_SESSION
 
     /* 内核私有权威布局参数（RING-01，绝不从共享内存反读） */
     UINT32 Epoch;
+    UINT32 QueueCount;
     UINT32 SqCapacity;
     UINT32 SqMask;
     UINT32 CqCapacity;
@@ -84,6 +151,7 @@ typedef struct _FSP_RING_SESSION
     UINT32 SmallSlotCount;
     UINT32 LargeSlotCount;
     UINT32 MaxInflight;
+    UINT64 QueueStride;
     UINT64 HeaderOffset;
     UINT64 StatsOffset;
     UINT64 SqOffset;
@@ -91,57 +159,18 @@ typedef struct _FSP_RING_SESSION
     UINT64 SmallSlotsOffset;
     UINT64 LargeSlotsOffset;
 
-    /* 共享区内核指针（指向锁定非分页系统映射） */
-    FSP_RING_QUEUE_HEADER *Header;
+    /* 全局只读统计镜像指针（Queue 0 Page 0）与非队列级回退计数 */
     FSP_RING_STATS *SharedStats;
-    FSP_RING_SQE *SqEntries;
-    FSP_RING_CQE *CqEntries;
-
-    /* SPSC 内核私有权威尾/头索引与单调防倒退游标（统一无符号 UINT32 模运算，RINGPOC-05） */
-    FAST_MUTEX SqLock;
-    UINT32 LocalSqTail;
-    UINT32 LastSeenSqHead;
-    UINT32 LocalCqHead;
-    UINT32 LastSeenCqTail;
-
-    /* 资源池锁与 O(1) 空闲栈（Inflight / SmallSlot / LargeSlot） */
-    KSPIN_LOCK PoolLock;
-    FSP_RING_INFLIGHT_ENTRY *Inflight;
-    UINT32 *FreeInflightStack;
-    UINT32 FreeInflightTop;
-    UINT32 *FreeSmallStack;
-    UINT32 FreeSmallTop;
-    UINT32 *FreeLargeStack;
-    UINT32 FreeLargeTop;
-
-    /* 回压队列（IoCsq：支持发布前标准取消 + 环满/槽满零死锁） */
-    KSPIN_LOCK BackpressureLock;
-    LIST_ENTRY BackpressureList;
-    IO_CSQ BackpressureCsq;
-    volatile LONG BackpressureCount;
-    BOOLEAN BackpressureStopped;
-
-    /* 事件对象与内核泵线程 */
-    PKEVENT UserWakeEvent;
-    PKEVENT KernelDoorbellEvent;
-    KEVENT KernelInternalEvent;
-    PETHREAD PumpThreadObject;
-
-    /* 内核私有权威可观测计数器（定期镜像到 SharedStats） */
-    volatile LONG64 RingRequestsRouted;
-    volatile LONG64 ReadRequestsRouted;
-    volatile LONG64 WriteRequestsRouted;
-    volatile LONG64 QueryInfoRequestsRouted;
-    volatile LONG64 RingCompletions;
-    volatile LONG64 RingCancelled;
     volatile LONG64 FallbackCount;
-    volatile LONG64 DoorbellCalls;
-    volatile LONG64 SlotExhausted;
-    volatile LONG64 StaleCqeDropped;
-    volatile LONG64 InvalidCqeDropped;
-    volatile LONG64 UserWakeupsSignaled;
-    volatile LONG64 KernelWakeupsSignaled;
-    volatile LONG ActiveInflight;
+
+    /* 轻量级守护进程存活/故障看门狗线程（热路径零唤醒） */
+    KEVENT WatchdogStopEvent;
+    KEVENT FaultedEvent;
+    PETHREAD WatchdogThreadObject;
+
+    /* 独立多队列数组 [0..QueueCount-1]（显式对齐至 64 B） */
+    PVOID QueuesRaw;
+    FSP_RING_QUEUE *Queues;
 } FSP_RING_SESSION;
 
 static VOID FspRingVolumeDetachInternal(
@@ -151,21 +180,54 @@ static VOID FspRingVolumeDetachInternal(
     FSP_RING_STATS *OutFinalStats);
 
 static VOID FspRingAsyncCleanupWork(PVOID Context);
+static ULONG FspRingPumpBackpressure(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue);
 
-/* 卷级自旋锁原子完成“取 RingSession 指针 + 取 PublishRundown 引用”（RINGPOC-01） */
-static FSP_RING_SESSION *FspRingAcquireSessionRef(FSP_FSVOL_DEVICE_EXTENSION *Ext)
+/* ==================== 热路径无全局锁 Cache-Aware Rundown 引用获取 ==================== */
+
+static inline FSP_RING_SESSION *FspRingAcquirePublishRef(FSP_FSVOL_DEVICE_EXTENSION *Ext)
 {
-    /* 未附着 Ring 时单次无锁检查直接返回，零开销 */
     if (0 == ReadPointerAcquire((PVOID volatile *)&Ext->RingSession))
         return 0;
 
-    KIRQL Irql;
-    KeAcquireSpinLock(&Ext->RingLock, &Irql);
-    FSP_RING_SESSION *Session = Ext->RingSession;
-    if (0 != Session && !ExAcquireRundownProtection(&Session->PublishRundown))
-        Session = 0;
-    KeReleaseSpinLock(&Ext->RingLock, Irql);
+    PEX_RUNDOWN_REF_CACHE_AWARE Rundown = Ext->RingPublishRundown;
+    if (0 == Rundown || !ExAcquireRundownProtectionCacheAware(Rundown))
+        return 0;
+
+    FSP_RING_SESSION *Session = (FSP_RING_SESSION *)ReadPointerAcquire((PVOID volatile *)&Ext->RingSession);
+    if (0 == Session)
+    {
+        ExReleaseRundownProtectionCacheAware(Rundown);
+        return 0;
+    }
     return Session;
+}
+
+static inline VOID FspRingReleasePublishRef(FSP_FSVOL_DEVICE_EXTENSION *Ext)
+{
+    ExReleaseRundownProtectionCacheAware(Ext->RingPublishRundown);
+}
+
+static inline FSP_RING_SESSION *FspRingAcquireDoorbellRef(FSP_FSVOL_DEVICE_EXTENSION *Ext)
+{
+    if (0 == ReadPointerAcquire((PVOID volatile *)&Ext->RingSession))
+        return 0;
+
+    PEX_RUNDOWN_REF_CACHE_AWARE Rundown = Ext->RingDoorbellRundown;
+    if (0 == Rundown || !ExAcquireRundownProtectionCacheAware(Rundown))
+        return 0;
+
+    FSP_RING_SESSION *Session = (FSP_RING_SESSION *)ReadPointerAcquire((PVOID volatile *)&Ext->RingSession);
+    if (0 == Session)
+    {
+        ExReleaseRundownProtectionCacheAware(Rundown);
+        return 0;
+    }
+    return Session;
+}
+
+static inline VOID FspRingReleaseDoorbellRef(FSP_FSVOL_DEVICE_EXTENSION *Ext)
+{
+    ExReleaseRundownProtectionCacheAware(Ext->RingDoorbellRundown);
 }
 
 static VOID FspRingSessionAddRef(FSP_RING_SESSION *Session)
@@ -178,14 +240,22 @@ static VOID FspRingSessionRelease(FSP_RING_SESSION *Session)
     if (0 != InterlockedDecrement(&Session->SessionRefCount))
         return;
 
-    if (0 != Session->Inflight)
-        FspFree(Session->Inflight);
-    if (0 != Session->FreeInflightStack)
-        FspFree(Session->FreeInflightStack);
-    if (0 != Session->FreeSmallStack)
-        FspFree(Session->FreeSmallStack);
-    if (0 != Session->FreeLargeStack)
-        FspFree(Session->FreeLargeStack);
+    if (0 != Session->Queues)
+    {
+        for (UINT32 q = 0; q < Session->QueueCount; q++)
+        {
+            FSP_RING_QUEUE *Q = &Session->Queues[q];
+            if (0 != Q->Inflight)
+                FspFree(Q->Inflight);
+            if (0 != Q->FreeInflightStack)
+                FspFree(Q->FreeInflightStack);
+            if (0 != Q->FreeSmallStack)
+                FspFree(Q->FreeSmallStack);
+            if (0 != Q->FreeLargeStack)
+                FspFree(Q->FreeLargeStack);
+        }
+        FspFree(Session->QueuesRaw);
+    }
 
     PDEVICE_OBJECT FsvolDeviceObject = Session->FsvolDeviceObject;
     FspFree(Session);
@@ -194,7 +264,7 @@ static VOID FspRingSessionRelease(FSP_RING_SESSION *Session)
         FspDeviceDereference(FsvolDeviceObject);
 }
 
-/* 零动态分配排队嵌入式异步清理工作项，并持有独立的 SessionRefCount 防并发 DETACH UAF */
+/* 零动态分配排队嵌入式异步清理工作项，并持有独立 SessionRefCount 防并发 DETACH UAF */
 static VOID FspRingQueueAsyncCleanup(FSP_RING_SESSION *Session)
 {
     if (0 != InterlockedCompareExchange(&Session->AsyncCleanupQueued, 1, 0))
@@ -208,14 +278,87 @@ static VOID FspRingQueueAsyncCleanup(FSP_RING_SESSION *Session)
     }
 }
 
-/* 将会话置入有界故障态并唤醒内核泵退出（RINGPOC-05） */
+static VOID FspRingWakeUserIfNeeded(FSP_RING_QUEUE *Queue, BOOLEAN Force)
+{
+    if (0 == Queue->Header || 0 == Queue->UserWakeEvent)
+        return;
+
+    KeMemoryBarrier();
+    if (Force || 0 != ReadAcquire(&Queue->Header->UserNeedsWakeup))
+    {
+        if (Force || 0 != InterlockedExchange(&Queue->Header->UserNeedsWakeup, 0))
+        {
+            InterlockedIncrement64(&Queue->UserWakeupsSignaled);
+            KeSetEvent(Queue->UserWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+}
+
+static VOID FspRingWakeAllQueuesForStop(FSP_RING_SESSION *Session)
+{
+    if (0 == Session->Queues)
+        return;
+
+    for (UINT32 q = 0; q < Session->QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        if (!Q->Initialized)
+            continue;
+        KeSetEvent(&Q->StopWaitEvent, IO_NO_INCREMENT, FALSE);
+        FspRingWakeUserIfNeeded(Q, TRUE);
+    }
+}
+
+/* 统一排空序（RING2C-03）：先停全局发布 -> 同步全队列 SqLock 栅栏 -> 再对外暴露 DRAINING 并唤醒全部队列 */
+static VOID FspRingBeginDrainAllQueues(FSP_RING_SESSION *Session)
+{
+    InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
+    if (0 == Session->Queues)
+        return;
+
+    for (UINT32 q = 0; q < Session->QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        if (!Q->Initialized)
+            continue;
+        KIRQL Irql;
+        KeAcquireSpinLock(&Q->SqLock, &Irql);
+        KeReleaseSpinLock(&Q->SqLock, Irql);
+    }
+
+    for (UINT32 q = 0; q < Session->QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        if (!Q->Initialized)
+            continue;
+        if (0 != Q->Header)
+            InterlockedCompareExchange(&Q->Header->KernelState,
+                FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
+        KeSetEvent(&Q->StopWaitEvent, IO_NO_INCREMENT, FALSE);
+        FspRingWakeUserIfNeeded(Q, TRUE);
+    }
+}
+
+/* 将会话置入有界故障态并唤醒所有用户泵与看门狗（可安全在 <= DISPATCH_LEVEL 调用） */
 static VOID FspRingEnterFaulted(FSP_RING_SESSION *Session)
 {
     InterlockedExchange(&Session->Faulted, 1);
     InterlockedExchange(&Session->State, FSP_RING_STATE_FAULTED);
-    if (0 != Session->Header)
-        InterlockedExchange(&Session->Header->KernelState, FSP_RING_STATE_FAULTED);
-    KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
+    if (0 != Session->Queues)
+    {
+        for (UINT32 q = 0; q < Session->QueueCount; q++)
+        {
+            FSP_RING_QUEUE *Q = &Session->Queues[q];
+            if (!Q->Initialized)
+                continue;
+            if (0 != Q->Header)
+                InterlockedExchange(&Q->Header->KernelState, FSP_RING_STATE_FAULTED);
+            KeSetEvent(&Q->StopWaitEvent, IO_NO_INCREMENT, FALSE);
+            if (0 != Q->UserWakeEvent)
+                KeSetEvent(Q->UserWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    KeSetEvent(&Session->FaultedEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* 校验单次快照 LocalCqe 全部基础与操作体保留字段为 0（RINGPOC-05） */
@@ -256,32 +399,46 @@ static BOOLEAN FspRingIsPowerOfTwo(UINT32 Value)
 
 static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutStats)
 {
-    KIRQL Irql;
-    UINT32 SmallInUse;
-    UINT32 LargeInUse;
-
-    KeAcquireSpinLock(&Session->PoolLock, &Irql);
-    SmallInUse = Session->SmallSlotCount - Session->FreeSmallTop;
-    LargeInUse = Session->LargeSlotCount - Session->FreeLargeTop;
-    KeReleaseSpinLock(&Session->PoolLock, Irql);
-
-    OutStats->RingRequestsRouted = (UINT64)InterlockedCompareExchange64(&Session->RingRequestsRouted, 0, 0);
-    OutStats->ReadRequestsRouted = (UINT64)InterlockedCompareExchange64(&Session->ReadRequestsRouted, 0, 0);
-    OutStats->WriteRequestsRouted = (UINT64)InterlockedCompareExchange64(&Session->WriteRequestsRouted, 0, 0);
-    OutStats->QueryInfoRequestsRouted = (UINT64)InterlockedCompareExchange64(&Session->QueryInfoRequestsRouted, 0, 0);
-    OutStats->RingCompletions = (UINT64)InterlockedCompareExchange64(&Session->RingCompletions, 0, 0);
-    OutStats->RingCancelled = (UINT64)InterlockedCompareExchange64(&Session->RingCancelled, 0, 0);
+    RtlZeroMemory(OutStats, sizeof(*OutStats));
     OutStats->FallbackCount = (UINT64)InterlockedCompareExchange64(&Session->FallbackCount, 0, 0);
-    OutStats->DoorbellCalls = (UINT64)InterlockedCompareExchange64(&Session->DoorbellCalls, 0, 0);
-    OutStats->SlotExhausted = (UINT64)InterlockedCompareExchange64(&Session->SlotExhausted, 0, 0);
-    OutStats->StaleCqeDropped = (UINT64)InterlockedCompareExchange64(&Session->StaleCqeDropped, 0, 0);
-    OutStats->InvalidCqeDropped = (UINT64)InterlockedCompareExchange64(&Session->InvalidCqeDropped, 0, 0);
-    OutStats->UserWakeupsSignaled = (UINT64)InterlockedCompareExchange64(&Session->UserWakeupsSignaled, 0, 0);
-    OutStats->KernelWakeupsSignaled = (UINT64)InterlockedCompareExchange64(&Session->KernelWakeupsSignaled, 0, 0);
-    OutStats->ActiveInflight = (UINT32)InterlockedCompareExchange(&Session->ActiveInflight, 0, 0);
-    OutStats->SmallSlotsInUse = SmallInUse;
-    OutStats->LargeSlotsInUse = LargeInUse;
-    OutStats->Reserved0 = 0;
+    OutStats->QueueCount = Session->QueueCount;
+
+    if (0 == Session->Queues)
+        return;
+
+    for (UINT32 q = 0; q < Session->QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        KIRQL Irql;
+        UINT32 SmallInUse;
+        UINT32 LargeInUse;
+
+        KeAcquireSpinLock(&Q->PoolLock, &Irql);
+        SmallInUse = Session->SmallSlotCount - Q->FreeSmallTop;
+        LargeInUse = Session->LargeSlotCount - Q->FreeLargeTop;
+        KeReleaseSpinLock(&Q->PoolLock, Irql);
+
+        UINT64 qRouted = (UINT64)InterlockedCompareExchange64(&Q->RingRequestsRouted, 0, 0);
+        if (q < FSP_RING_MAX_QUEUES)
+            OutStats->QueueRouted[q] = qRouted;
+
+        OutStats->RingRequestsRouted += qRouted;
+        OutStats->ReadRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->ReadRequestsRouted, 0, 0);
+        OutStats->WriteRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->WriteRequestsRouted, 0, 0);
+        OutStats->QueryInfoRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->QueryInfoRequestsRouted, 0, 0);
+        OutStats->RingCompletions += (UINT64)InterlockedCompareExchange64(&Q->RingCompletions, 0, 0);
+        OutStats->RingCancelled += (UINT64)InterlockedCompareExchange64(&Q->RingCancelled, 0, 0);
+        OutStats->DoorbellCalls += (UINT64)InterlockedCompareExchange64(&Q->DoorbellCalls, 0, 0);
+        OutStats->FastIoDoorbellCalls += (UINT64)InterlockedCompareExchange64(&Q->FastIoDoorbellCalls, 0, 0);
+        OutStats->SlotExhausted += (UINT64)InterlockedCompareExchange64(&Q->SlotExhausted, 0, 0);
+        OutStats->StaleCqeDropped += (UINT64)InterlockedCompareExchange64(&Q->StaleCqeDropped, 0, 0);
+        OutStats->InvalidCqeDropped += (UINT64)InterlockedCompareExchange64(&Q->InvalidCqeDropped, 0, 0);
+        OutStats->UserWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->UserWakeupsSignaled, 0, 0);
+        OutStats->KernelWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->KernelWakeupsSignaled, 0, 0);
+        OutStats->ActiveInflight += (UINT32)InterlockedCompareExchange(&Q->ActiveInflight, 0, 0);
+        OutStats->SmallSlotsInUse += SmallInUse;
+        OutStats->LargeSlotsInUse += LargeInUse;
+    }
 }
 
 static VOID FspRingMirrorStats(FSP_RING_SESSION *Session)
@@ -294,48 +451,32 @@ static VOID FspRingMirrorStats(FSP_RING_SESSION *Session)
     }
 }
 
-static VOID FspRingWakeUserIfNeeded(FSP_RING_SESSION *Session, BOOLEAN Force)
-{
-    if (0 == Session->Header || 0 == Session->UserWakeEvent)
-        return;
-
-    KeMemoryBarrier();
-    if (Force || 0 != ReadAcquire(&Session->Header->UserNeedsWakeup))
-    {
-        if (Force || 0 != InterlockedExchange(&Session->Header->UserNeedsWakeup, 0))
-        {
-            InterlockedIncrement64(&Session->UserWakeupsSignaled);
-            KeSetEvent(Session->UserWakeEvent, IO_NO_INCREMENT, FALSE);
-        }
-    }
-}
-
-/* ==================== Backpressure IoCsq 回调 ==================== */
+/* ==================== 每队列 Backpressure IoCsq 回调 ==================== */
 
 static NTSTATUS FspRingBpInsertIrpEx(PIO_CSQ Csq, PIRP Irp, PVOID InsertContext)
 {
-    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, BackpressureCsq);
+    FSP_RING_QUEUE *Queue = CONTAINING_RECORD(Csq, FSP_RING_QUEUE, BackpressureCsq);
     UNREFERENCED_PARAMETER(InsertContext);
 
-    if (Session->BackpressureStopped)
+    if (Queue->BackpressureStopped)
         return STATUS_CANCELLED;
 
-    InsertTailList(&Session->BackpressureList, &Irp->Tail.Overlay.ListEntry);
-    InterlockedIncrement(&Session->BackpressureCount);
+    InsertTailList(&Queue->BackpressureList, &Irp->Tail.Overlay.ListEntry);
+    InterlockedIncrement(&Queue->BackpressureCount);
     return STATUS_SUCCESS;
 }
 
 static VOID FspRingBpRemoveIrp(PIO_CSQ Csq, PIRP Irp)
 {
-    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, BackpressureCsq);
+    FSP_RING_QUEUE *Queue = CONTAINING_RECORD(Csq, FSP_RING_QUEUE, BackpressureCsq);
     RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
-    InterlockedDecrement(&Session->BackpressureCount);
+    InterlockedDecrement(&Queue->BackpressureCount);
 }
 
 static PIRP FspRingBpPeekNextIrp(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext)
 {
-    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, BackpressureCsq);
-    PLIST_ENTRY Head = &Session->BackpressureList;
+    FSP_RING_QUEUE *Queue = CONTAINING_RECORD(Csq, FSP_RING_QUEUE, BackpressureCsq);
+    PLIST_ENTRY Head = &Queue->BackpressureList;
     PLIST_ENTRY Entry = (0 == Irp) ? Head->Flink : Irp->Tail.Overlay.ListEntry.Flink;
     UNREFERENCED_PARAMETER(PeekContext);
 
@@ -347,15 +488,15 @@ static PIRP FspRingBpPeekNextIrp(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext)
 _IRQL_raises_(DISPATCH_LEVEL)
 static VOID FspRingBpAcquireLock(PIO_CSQ Csq, _At_(*PIrql, _IRQL_saves_) PKIRQL PIrql)
 {
-    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, BackpressureCsq);
-    KeAcquireSpinLock(&Session->BackpressureLock, PIrql);
+    FSP_RING_QUEUE *Queue = CONTAINING_RECORD(Csq, FSP_RING_QUEUE, BackpressureCsq);
+    KeAcquireSpinLock(&Queue->BackpressureLock, PIrql);
 }
 
 _IRQL_requires_(DISPATCH_LEVEL)
 static VOID FspRingBpReleaseLock(PIO_CSQ Csq, _IRQL_restores_ KIRQL Irql)
 {
-    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, BackpressureCsq);
-    KeReleaseSpinLock(&Session->BackpressureLock, Irql);
+    FSP_RING_QUEUE *Queue = CONTAINING_RECORD(Csq, FSP_RING_QUEUE, BackpressureCsq);
+    KeReleaseSpinLock(&Queue->BackpressureLock, Irql);
 }
 
 static VOID FspRingBpCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp)
@@ -364,10 +505,11 @@ static VOID FspRingBpCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp)
     FspIopCompleteCanceledIrp(Irp);
 }
 
-/* ==================== 资源池：一次性预留与释放 (RING-02) ==================== */
+/* ==================== 每队列独立资源池：一次性预留与释放 (RING-02) ==================== */
 
 static BOOLEAN FspRingReserveEntryAndSlot(
     FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
     UINT32 Kind,
     UINT32 Length,
     FSP_RING_INFLIGHT_ENTRY **PEntry)
@@ -391,37 +533,37 @@ static BOOLEAN FspRingReserveEntryAndSlot(
             return FALSE;
     }
 
-    KeAcquireSpinLock(&Session->PoolLock, &Irql);
+    KeAcquireSpinLock(&Queue->PoolLock, &Irql);
 
-    if (0 == Session->FreeInflightTop)
+    if (0 == Queue->FreeInflightTop)
     {
-        KeReleaseSpinLock(&Session->PoolLock, Irql);
+        KeReleaseSpinLock(&Queue->PoolLock, Irql);
         return FALSE;
     }
 
     if (FSP_RING_SLOT_KIND_SMALL == SlotKind)
     {
-        if (0 == Session->FreeSmallTop)
+        if (0 == Queue->FreeSmallTop)
         {
-            KeReleaseSpinLock(&Session->PoolLock, Irql);
+            KeReleaseSpinLock(&Queue->PoolLock, Irql);
             return FALSE;
         }
-        DataSlotId = Session->FreeSmallStack[--Session->FreeSmallTop];
-        DataOffset = Session->SmallSlotsOffset + (UINT64)DataSlotId * FSP_RING_SMALL_SLOT_SIZE;
+        DataSlotId = Queue->FreeSmallStack[--Queue->FreeSmallTop];
+        DataOffset = Queue->SmallSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_SMALL_SLOT_SIZE;
     }
     else if (FSP_RING_SLOT_KIND_LARGE == SlotKind)
     {
-        if (0 == Session->FreeLargeTop)
+        if (0 == Queue->FreeLargeTop)
         {
-            KeReleaseSpinLock(&Session->PoolLock, Irql);
+            KeReleaseSpinLock(&Queue->PoolLock, Irql);
             return FALSE;
         }
-        DataSlotId = Session->FreeLargeStack[--Session->FreeLargeTop];
-        DataOffset = Session->LargeSlotsOffset + (UINT64)DataSlotId * FSP_RING_LARGE_SLOT_SIZE;
+        DataSlotId = Queue->FreeLargeStack[--Queue->FreeLargeTop];
+        DataOffset = Queue->LargeSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_LARGE_SLOT_SIZE;
     }
 
-    EntryIdx = Session->FreeInflightStack[--Session->FreeInflightTop];
-    Entry = &Session->Inflight[EntryIdx];
+    EntryIdx = Queue->FreeInflightStack[--Queue->FreeInflightTop];
+    Entry = &Queue->Inflight[EntryIdx];
     Entry->Generation = (Entry->Generation + 1U) & 0xFFFFFFU;
     if (0 == Entry->Generation)
         Entry->Generation = 1U;
@@ -430,13 +572,13 @@ static BOOLEAN FspRingReserveEntryAndSlot(
     Entry->DataSlotId = DataSlotId;
     Entry->DataSlotKind = SlotKind;
     Entry->DataOffset = DataOffset;
-    Entry->RequestId = FspRingMakeRequestId(Session->Epoch, Entry->Generation, EntryIdx);
+    Entry->RequestId = FspRingMakeRequestId(Session->Epoch, Queue->QueueId, Entry->Generation, EntryIdx);
     Entry->Irp = 0;
     InterlockedExchange(&Entry->CqeReturnedGen, 0);
     InterlockedExchange(&Entry->StateAndGen,
         FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_PREPARING, Entry->Generation));
 
-    KeReleaseSpinLock(&Session->PoolLock, Irql);
+    KeReleaseSpinLock(&Queue->PoolLock, Irql);
 
     *PEntry = Entry;
     return TRUE;
@@ -444,6 +586,7 @@ static BOOLEAN FspRingReserveEntryAndSlot(
 
 static VOID FspRingReleaseEntryAndSlot(
     FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
     FSP_RING_INFLIGHT_ENTRY *Entry)
 {
     KIRQL Irql;
@@ -460,29 +603,27 @@ static VOID FspRingReleaseEntryAndSlot(
     Entry->ExpectedLength = 0;
     InterlockedExchange(&Entry->CqeReturnedGen, 0);
 
-    KeAcquireSpinLock(&Session->PoolLock, &Irql);
+    KeAcquireSpinLock(&Queue->PoolLock, &Irql);
 
     InterlockedExchange(&Entry->StateAndGen, FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_FREE, Gen));
     if (FSP_RING_SLOT_KIND_SMALL == DataSlotKind && DataSlotId < Session->SmallSlotCount)
-        Session->FreeSmallStack[Session->FreeSmallTop++] = DataSlotId;
+        Queue->FreeSmallStack[Queue->FreeSmallTop++] = DataSlotId;
     else if (FSP_RING_SLOT_KIND_LARGE == DataSlotKind && DataSlotId < Session->LargeSlotCount)
-        Session->FreeLargeStack[Session->FreeLargeTop++] = DataSlotId;
+        Queue->FreeLargeStack[Queue->FreeLargeTop++] = DataSlotId;
 
-    Session->FreeInflightStack[Session->FreeInflightTop++] = SlotIndex;
+    Queue->FreeInflightStack[Queue->FreeInflightTop++] = SlotIndex;
 
-    KeReleaseSpinLock(&Session->PoolLock, Irql);
+    KeReleaseSpinLock(&Queue->PoolLock, Irql);
+
+    /* 递增槽位释放进度序号，供回压泵在 pop/re-insert 竞争窗口精确复检（RING2C-05） */
+    InterlockedIncrement(&Queue->SlotReleaseSeq);
 }
 
 /* ==================== SQ 发布核心 (RING-02 / RING-04) ==================== */
 
-/* 返回值：
- *   STATUS_SUCCESS              -> 已成功发布到 SQ，且 IRP 已标 pending
- *   STATUS_RETRY                -> 环满或槽满，未标 pending，调用方可入 BackpressureCsq
- *   STATUS_CANCELLED            -> 会话非 Active（已进入 Draining）
- *   其他失败 NTSTATUS           -> 数据不可访问等严重错误
- */
 static NTSTATUS FspRingPublishIrpInternal(
     FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
     PIRP Irp,
     FSP_FSCTL_TRANSACT_REQ *Request,
     BOOLEAN AlreadyPending)
@@ -491,6 +632,7 @@ static NTSTATUS FspRingPublishIrpInternal(
     UINT32 Length = 0;
     FSP_RING_INFLIGHT_ENTRY *Entry = 0;
     FSP_RING_SQE LocalSqe;
+    KIRQL Irql;
 
     if (FspFsctlTransactReadKind == Kind)
         Length = Request->Req.Read.Length;
@@ -500,33 +642,31 @@ static NTSTATUS FspRingPublishIrpInternal(
     if (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State))
         return STATUS_CANCELLED;
 
-    /* 发布前取消检查：直接由准备线程自行回滚预留槽并退出 */
     if (Irp->Cancel)
         return STATUS_CANCELLED;
 
-    /* 一次性预留 InflightEntry + DataSlot（不足即立即返回 STATUS_RETRY，绝不持槽死等） */
-    if (!FspRingReserveEntryAndSlot(Session, Kind, Length, &Entry))
+    if (!FspRingReserveEntryAndSlot(Session, Queue, Kind, Length, &Entry))
         return STATUS_RETRY;
 
-    /* 写请求：在无锁 PASSIVE/APC 级别把客户 MDL 数据拷入内核锁定共享数据槽 */
+    /* 写请求：在无锁 PASSIVE 级别把客户 MDL 数据拷入本队列锁定共享数据槽 */
     if (FspFsctlTransactWriteKind == Kind && 0 < Length)
     {
         if (Irp->Cancel)
         {
-            FspRingReleaseEntryAndSlot(Session, Entry);
+            FspRingReleaseEntryAndSlot(Session, Queue, Entry);
             return STATUS_CANCELLED;
         }
         PVOID SystemAddress = MmGetSystemAddressForMdlSafe(
             Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
         if (0 == SystemAddress)
         {
-            FspRingReleaseEntryAndSlot(Session, Entry);
+            FspRingReleaseEntryAndSlot(Session, Queue, Entry);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         RtlCopyMemory((PUINT8)Session->KernelViewBase + Entry->DataOffset, SystemAddress, Length);
     }
 
-    /* 构造栈上 128 B SQE */
+    /* 构造栈上 128 B SQE（整块清零杜绝内核栈信息泄露） */
     RtlZeroMemory(&LocalSqe, sizeof(LocalSqe));
     LocalSqe.RequestId = Entry->RequestId;
     LocalSqe.Kind = Kind;
@@ -566,68 +706,147 @@ static NTSTATUS FspRingPublishIrpInternal(
         LocalSqe.UserContext2 = Request->Req.QueryInformation.UserContext2;
     }
 
-    /* 串行化 SQ 写入（保证严格单写入者 SPSC 内存序 + SqHead 单调防倒退校验） */
-    ExAcquireFastMutex(&Session->SqLock);
+    /* 每队列短自旋锁串行化 SQ 写入与 SqHead 单调防倒退校验 */
+    KeAcquireSpinLock(&Queue->SqLock, &Irql);
 
     if (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State) || Irp->Cancel)
     {
-        ExReleaseFastMutex(&Session->SqLock);
-        FspRingReleaseEntryAndSlot(Session, Entry);
+        KeReleaseSpinLock(&Queue->SqLock, Irql);
+        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
         return STATUS_CANCELLED;
     }
 
-    UINT32 rawSqHead = (UINT32)ReadAcquire(&Session->Header->SqHead);
-    UINT32 sqHeadDelta = rawSqHead - Session->LastSeenSqHead;
-    UINT32 maxSqHeadDelta = Session->LocalSqTail - Session->LastSeenSqHead;
+    UINT32 rawSqHead = (UINT32)ReadAcquire(&Queue->Header->SqHead);
+    UINT32 sqHeadDelta = rawSqHead - Queue->LastSeenSqHead;
+    UINT32 maxSqHeadDelta = Queue->LocalSqTail - Queue->LastSeenSqHead;
     if (sqHeadDelta <= maxSqHeadDelta)
     {
-        Session->LastSeenSqHead = rawSqHead;
+        Queue->LastSeenSqHead = rawSqHead;
     }
     else
     {
-        /* 检测到非法/倒退 SqHead，标记有界故障态并退出发布（RINGPOC-05） */
-        InterlockedIncrement64(&Session->InvalidCqeDropped);
+        InterlockedIncrement64(&Queue->InvalidCqeDropped);
         FspRingEnterFaulted(Session);
-        ExReleaseFastMutex(&Session->SqLock);
-        FspRingReleaseEntryAndSlot(Session, Entry);
+        KeReleaseSpinLock(&Queue->SqLock, Irql);
+        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
         return STATUS_CANCELLED;
     }
 
-    UINT32 sqUsed = Session->LocalSqTail - Session->LastSeenSqHead;
+    UINT32 sqUsed = Queue->LocalSqTail - Queue->LastSeenSqHead;
     if (sqUsed >= Session->SqCapacity)
     {
-        ExReleaseFastMutex(&Session->SqLock);
-        FspRingReleaseEntryAndSlot(Session, Entry);
+        KeReleaseSpinLock(&Queue->SqLock, Irql);
+        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
         return STATUS_RETRY;
     }
 
-    /* 在 SQE 对用户态可见前标定 IRP Pending 并迁移 Entry 至 INFLIGHT */
     if (!AlreadyPending)
         IoMarkIrpPending(Irp);
 
     Entry->Irp = Irp;
-    InterlockedIncrement(&Session->ActiveInflight);
+    InterlockedIncrement(&Queue->ActiveInflight);
     InterlockedExchange(&Entry->StateAndGen,
         FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, Entry->Generation));
 
-    UINT32 sqIdx = Session->LocalSqTail & Session->SqMask;
-    RtlCopyMemory(&Session->SqEntries[sqIdx], &LocalSqe, sizeof(LocalSqe));
+    UINT32 sqIdx = Queue->LocalSqTail & Session->SqMask;
+    RtlCopyMemory(&Queue->SqEntries[sqIdx], &LocalSqe, sizeof(LocalSqe));
 
-    Session->LocalSqTail++;
-    WriteRelease(&Session->Header->SqTail, (LONG)Session->LocalSqTail);
+    Queue->LocalSqTail++;
+    WriteRelease(&Queue->PublishedSqTail, (LONG)Queue->LocalSqTail);
+    WriteRelease(&Queue->Header->SqTail, (LONG)Queue->LocalSqTail);
 
-    ExReleaseFastMutex(&Session->SqLock);
+    KeReleaseSpinLock(&Queue->SqLock, Irql);
 
-    InterlockedIncrement64(&Session->RingRequestsRouted);
+    InterlockedIncrement64(&Queue->RingRequestsRouted);
     if (FspFsctlTransactReadKind == Kind)
-        InterlockedIncrement64(&Session->ReadRequestsRouted);
+        InterlockedIncrement64(&Queue->ReadRequestsRouted);
     else if (FspFsctlTransactWriteKind == Kind)
-        InterlockedIncrement64(&Session->WriteRequestsRouted);
+        InterlockedIncrement64(&Queue->WriteRequestsRouted);
     else
-        InterlockedIncrement64(&Session->QueryInfoRequestsRouted);
+        InterlockedIncrement64(&Queue->QueryInfoRequestsRouted);
 
-    FspRingWakeUserIfNeeded(Session, FALSE);
+    FspRingWakeUserIfNeeded(Queue, FALSE);
     return STATUS_SUCCESS;
+}
+
+/* 智能多队列选择（2C 收口调优）：
+ * - 大块载荷 (> 64 KiB)：直接向空闲队列展开，最大化多核并行带宽（如 1 MiB 顺序读 +122%）；
+ * - 小中块载荷 (<= 64 KiB)：优先复用已唤醒且负载 < HotBatchTarget 的热队列避免每 I/O 跨核 KeSetEvent 风暴，
+ *   超过批阈值后自动溢出至空闲/最轻队列实现多核并行扩展；QD1/轻载保持核本地粘滞。 */
+static UINT32 FspRingSelectQueue(FSP_RING_SESSION *Session, PIRP Irp, UINT32 Length)
+{
+    UINT32 QCount = Session->QueueCount;
+    if (1U == QCount)
+        return 0U;
+
+    UINT32 Preferred = KeGetCurrentProcessorNumberEx(0) % QCount;
+    FSP_RING_QUEUE *PrefQ = &Session->Queues[Preferred];
+    UINT32 PrefLoad = (UINT32)ReadAcquire(&PrefQ->ActiveInflight) +
+                      (UINT32)ReadAcquire(&PrefQ->BackpressureCount);
+
+    if (Length > FSP_RING_SMALL_SLOT_SIZE)
+    {
+        if (0 == PrefLoad)
+            return Preferred;
+        UINT32 Start = (Preferred + 1U + (UINT32)(((UINT_PTR)Irp >> 6) % QCount)) % QCount;
+        UINT32 Best = Preferred;
+        UINT32 BestLoad = PrefLoad;
+        for (UINT32 i = 0; i < QCount; i++)
+        {
+            UINT32 q = (Start + i) % QCount;
+            FSP_RING_QUEUE *Cand = &Session->Queues[q];
+            UINT32 Load = (UINT32)ReadAcquire(&Cand->ActiveInflight) +
+                          (UINT32)ReadAcquire(&Cand->BackpressureCount);
+            if (0 == Load)
+                return q;
+            if (Load < BestLoad)
+            {
+                BestLoad = Load;
+                Best = q;
+            }
+        }
+        return Best;
+    }
+
+    const UINT32 HotBatchTarget = 2U;
+
+    if (PrefLoad < HotBatchTarget && 0 == ReadAcquire(&PrefQ->Header->UserNeedsWakeup))
+        return Preferred;
+
+    UINT32 AwakeBest = FSP_RING_QUEUE_ALL;
+    UINT32 AwakeBestLoad = HotBatchTarget;
+    UINT32 IdleBest = FSP_RING_QUEUE_ALL;
+    UINT32 LeastIdx = Preferred;
+    UINT32 LeastLoad = PrefLoad;
+    UINT32 Start = (Preferred + (UINT32)(((UINT_PTR)Irp >> 6) % QCount)) % QCount;
+
+    for (UINT32 i = 0; i < QCount; i++)
+    {
+        UINT32 q = (Start + i) % QCount;
+        FSP_RING_QUEUE *Cand = &Session->Queues[q];
+        UINT32 Load = (UINT32)ReadAcquire(&Cand->ActiveInflight) +
+                      (UINT32)ReadAcquire(&Cand->BackpressureCount);
+        if (Load < LeastLoad)
+        {
+            LeastLoad = Load;
+            LeastIdx = q;
+        }
+        if (0 == Load && FSP_RING_QUEUE_ALL == IdleBest)
+            IdleBest = q;
+        if (Load < AwakeBestLoad && 0 == ReadAcquire(&Cand->Header->UserNeedsWakeup))
+        {
+            AwakeBestLoad = Load;
+            AwakeBest = q;
+        }
+    }
+
+    if (FSP_RING_QUEUE_ALL != AwakeBest)
+        return AwakeBest;
+    if (0 == PrefLoad)
+        return Preferred;
+    if (FSP_RING_QUEUE_ALL != IdleBest)
+        return IdleBest;
+    return LeastIdx;
 }
 
 /* ==================== 热路径切入点（由 driver.h & wq.c 调用） ==================== */
@@ -640,19 +859,19 @@ BOOLEAN FspRingTryPostIrp(
 {
     UNREFERENCED_PARAMETER(BestEffort);
 
-    /* 卷级自旋锁原子化完成“读取 RingSession + 获取 PublishRundown 引用”（RINGPOC-01） */
-    FSP_RING_SESSION *Session = FspRingAcquireSessionRef(FsvolDeviceExtension);
+    FSP_RING_SESSION *Session = FspRingAcquirePublishRef(FsvolDeviceExtension);
     if (0 == Session)
         return FALSE;
 
     if (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State))
     {
-        ExReleaseRundownProtection(&Session->PublishRundown);
+        FspRingReleasePublishRef(FsvolDeviceExtension);
         return FALSE;
     }
 
     FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
     BOOLEAN Eligible = FALSE;
+    UINT32 ReqLength = 0;
     if (0 != Request)
     {
         switch (Request->Kind)
@@ -660,12 +879,18 @@ BOOLEAN FspRingTryPostIrp(
         case FspFsctlTransactReadKind:
             if (Request->Req.Read.Length <= FSP_RING_MAX_PAYLOAD_SIZE &&
                 (0 == Request->Req.Read.Length || 0 != Irp->MdlAddress))
+            {
                 Eligible = TRUE;
+                ReqLength = Request->Req.Read.Length;
+            }
             break;
         case FspFsctlTransactWriteKind:
             if (Request->Req.Write.Length <= FSP_RING_MAX_PAYLOAD_SIZE &&
                 (0 == Request->Req.Write.Length || 0 != Irp->MdlAddress))
+            {
                 Eligible = TRUE;
+                ReqLength = Request->Req.Write.Length;
+            }
             break;
         case FspFsctlTransactQueryInformationKind:
             Eligible = TRUE;
@@ -678,60 +903,76 @@ BOOLEAN FspRingTryPostIrp(
     if (!Eligible)
     {
         InterlockedIncrement64(&Session->FallbackCount);
-        ExReleaseRundownProtection(&Session->PublishRundown);
+        FspRingReleasePublishRef(FsvolDeviceExtension);
         return FALSE;
     }
 
+    UINT32 QCount = Session->QueueCount;
+    UINT32 PrimaryIdx = FspRingSelectQueue(Session, Irp, ReqLength);
     NTSTATUS Status = STATUS_RETRY;
 
-    /* 若当前无积压回压队列，直接快速发布到 SQ（零线程切换） */
-    if (0 == InterlockedCompareExchange(&Session->BackpressureCount, 0, 0))
-        Status = FspRingPublishIrpInternal(Session, Irp, Request, FALSE);
+    /* 优先尝试主选队列；若满且多队列，顺延探测其余队列避免假背压 */
+    for (UINT32 step = 0; step < QCount; step++)
+    {
+        UINT32 q = (PrimaryIdx + step) % QCount;
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        if (0 != ReadAcquire(&Q->BackpressureCount))
+            continue;
+
+        Status = FspRingPublishIrpInternal(Session, Q, Irp, Request, FALSE);
+        if (STATUS_RETRY != Status)
+            break;
+    }
 
     if (STATUS_SUCCESS == Status)
     {
         if (0 != PResult)
             *PResult = STATUS_PENDING;
-        ExReleaseRundownProtection(&Session->PublishRundown);
+        FspRingReleasePublishRef(FsvolDeviceExtension);
         return TRUE;
     }
 
     if (STATUS_RETRY == Status)
     {
-        InterlockedIncrement64(&Session->SlotExhausted);
-        /* 插入可取消回压队列，由内核泵线程在槽位/环空出时立即发布 */
-        NTSTATUS BpStatus = IoCsqInsertIrpEx(&Session->BackpressureCsq, Irp, 0, 0);
+        FSP_RING_QUEUE *BpQ = &Session->Queues[PrimaryIdx];
+        InterlockedIncrement64(&BpQ->SlotExhausted);
+
+        NTSTATUS BpStatus = IoCsqInsertIrpEx(&BpQ->BackpressureCsq, Irp, 0, 0);
         if (NT_SUCCESS(BpStatus))
         {
-            KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
+            /* 闭合入队与用户泵睡眠竞争：屏障后立刻尝试泵一次并唤醒目标队列 */
+            KeMemoryBarrier();
+            (VOID)FspRingPumpBackpressure(Session, BpQ);
+            FspRingWakeUserIfNeeded(BpQ, FALSE);
+
             if (0 != PResult)
                 *PResult = STATUS_PENDING;
-            ExReleaseRundownProtection(&Session->PublishRundown);
+            FspRingReleasePublishRef(FsvolDeviceExtension);
             return TRUE;
         }
-        /* 回压队列已停止 -> 退回传统 IOQ 走统一取消 */
-        ExReleaseRundownProtection(&Session->PublishRundown);
+
+        FspRingReleasePublishRef(FsvolDeviceExtension);
         return FALSE;
     }
 
     if (STATUS_CANCELLED == Status)
     {
-        ExReleaseRundownProtection(&Session->PublishRundown);
+        FspRingReleasePublishRef(FsvolDeviceExtension);
         return FALSE;
     }
 
-    /* 严重错误（如 MDL 系统映射失败），由 FSP_LEAVE_MJ 按错误完成 */
-    ExReleaseRundownProtection(&Session->PublishRundown);
+    FspRingReleasePublishRef(FsvolDeviceExtension);
     if (0 != PResult)
         *PResult = Status;
     FspIopCompleteIrp(Irp, Status);
     return TRUE;
 }
 
-/* ==================== CQ 完成分发 (RING-01 / RING-02) ==================== */
+/* ==================== CQ 同步内联完成分发 (RING-01 / RING-02) ==================== */
 
 static VOID FspRingCompleteReadIrp(
     FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
     PIRP Irp,
     FSP_RING_INFLIGHT_ENTRY *Entry,
     const FSP_RING_CQE *LocalCqe)
@@ -752,7 +993,7 @@ static VOID FspRingCompleteReadIrp(
     UINT32 Bytes = LocalCqe->BytesTransferred;
     if (Bytes > Entry->ExpectedLength || Bytes != LocalCqe->IoStatus.Information)
     {
-        InterlockedIncrement64(&Session->InvalidCqeDropped);
+        InterlockedIncrement64(&Queue->InvalidCqeDropped);
         Irp->IoStatus.Information = 0;
         FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
         return;
@@ -794,8 +1035,78 @@ static VOID FspRingCompleteReadIrp(
     FspIopCompleteIrp(Irp, STATUS_SUCCESS);
 }
 
-static VOID FspRingCompleteWriteOrQueryIrp(
-    FSP_RING_SESSION *Session,
+/* 直通写完成路径：与 src\sys\write.c:648-695 完全等价，消除 LocalRsp 栈清零、二次拷贝与 FspIopDispatchComplete 间接分发 */
+static VOID FspRingCompleteWriteIrp(
+    FSP_RING_QUEUE *Queue,
+    PIRP Irp,
+    FSP_RING_INFLIGHT_ENTRY *Entry,
+    const FSP_RING_CQE *LocalCqe)
+{
+    NTSTATUS Status = (NTSTATUS)LocalCqe->IoStatus.Status;
+
+    if (STATUS_PENDING == Status ||
+        FlagOn(Status, FSP_STATUS_PRIVATE_BIT | FSP_STATUS_IGNORE_BIT))
+        Status = STATUS_INTERNAL_ERROR;
+
+    if (!NT_SUCCESS(Status))
+    {
+        Irp->IoStatus.Information = 0;
+        FspIopCompleteIrp(Irp, Status);
+        return;
+    }
+
+    UINT32 Bytes = LocalCqe->BytesTransferred;
+    if (0 == (LocalCqe->Flags & FSP_RING_CQE_FLAG_HAS_FILE_INFO) ||
+        Bytes > Entry->ExpectedLength ||
+        Bytes != LocalCqe->IoStatus.Information)
+    {
+        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+        Irp->IoStatus.Information = 0;
+        FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
+        return;
+    }
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    LARGE_INTEGER WriteOffset = IrpSp->Parameters.Write.ByteOffset;
+    BOOLEAN WriteToEndOfFile =
+        FILE_WRITE_TO_END_OF_FILE == WriteOffset.LowPart && -1L == WriteOffset.HighPart;
+    BOOLEAN PagingIo = BooleanFlagOn(Irp->Flags, IRP_PAGING_IO);
+    BOOLEAN SynchronousIo = BooleanFlagOn(FileObject->Flags, FO_SYNCHRONOUS_IO);
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+
+    if (0 == FspIrpTopFlags(Irp))
+    {
+        UINT64 OriginalFileSize = FileNode->Header.FileSize.QuadPart;
+
+        FspFileNodeSetFileInfo(FileNode, FileObject, &LocalCqe->Op.Write.FileInfo, TRUE);
+
+        if (OriginalFileSize != LocalCqe->Op.Write.FileInfo.FileSize)
+            FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED, FALSE);
+
+        if (SynchronousIo && !PagingIo)
+            FileObject->CurrentByteOffset.QuadPart = WriteToEndOfFile ?
+                LocalCqe->Op.Write.FileInfo.FileSize :
+                WriteOffset.QuadPart + Bytes;
+
+        if (!PagingIo)
+            SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
+
+        FspIopResetRequest(Request, 0);
+    }
+    else
+    {
+        ASSERT(PagingIo);
+        FspIopResetRequest(Request, 0);
+    }
+
+    Irp->IoStatus.Information = Bytes;
+    FspIopCompleteIrp(Irp, STATUS_SUCCESS);
+}
+
+static VOID FspRingCompleteQueryInfoIrp(
+    FSP_RING_QUEUE *Queue,
     PIRP Irp,
     FSP_RING_INFLIGHT_ENTRY *Entry,
     const FSP_RING_CQE *LocalCqe)
@@ -808,24 +1119,13 @@ static VOID FspRingCompleteWriteOrQueryIrp(
         FlagOn(Status, FSP_STATUS_PRIVATE_BIT | FSP_STATUS_IGNORE_BIT))
         Status = STATUS_INTERNAL_ERROR;
 
-    if (FspFsctlTransactWriteKind == Entry->ExpectedKind && NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status))
     {
-        if (0 == (LocalCqe->Flags & FSP_RING_CQE_FLAG_HAS_FILE_INFO) ||
-            LocalCqe->BytesTransferred > Entry->ExpectedLength ||
-            LocalCqe->BytesTransferred != LocalCqe->IoStatus.Information)
-        {
-            InterlockedIncrement64(&Session->InvalidCqeDropped);
-            Status = STATUS_INTERNAL_ERROR;
-        }
-    }
-    else if (FspFsctlTransactQueryInformationKind == Entry->ExpectedKind && NT_SUCCESS(Status))
-    {
-        /* RINGPOC-05：成功 QueryInfo 必带 HAS_FILE_INFO 且 BytesTransferred/Information == 0 */
         if (0 == (LocalCqe->Flags & FSP_RING_CQE_FLAG_HAS_FILE_INFO) ||
             0 != LocalCqe->BytesTransferred ||
             0 != LocalCqe->IoStatus.Information)
         {
-            InterlockedIncrement64(&Session->InvalidCqeDropped);
+            InterlockedIncrement64(&Queue->InvalidCqeDropped);
             Status = STATUS_INTERNAL_ERROR;
         }
     }
@@ -836,161 +1136,190 @@ static VOID FspRingCompleteWriteOrQueryIrp(
     LocalRsp->Kind = Entry->ExpectedKind;
     LocalRsp->Hint = (UINT64)(UINT_PTR)Irp;
     LocalRsp->IoStatus.Status = (UINT32)Status;
-    LocalRsp->IoStatus.Information = NT_SUCCESS(Status) ? LocalCqe->IoStatus.Information : 0;
+    LocalRsp->IoStatus.Information = 0;
 
     if (NT_SUCCESS(Status))
     {
-        if (FspFsctlTransactWriteKind == Entry->ExpectedKind)
-            RtlCopyMemory(&LocalRsp->Rsp.Write.FileInfo,
-                &LocalCqe->Op.Write.FileInfo, sizeof(FSP_FSCTL_FILE_INFO));
-        else if (FspFsctlTransactQueryInformationKind == Entry->ExpectedKind)
-            RtlCopyMemory(&LocalRsp->Rsp.QueryInformation.FileInfo,
-                &LocalCqe->Op.QueryInformation.FileInfo, sizeof(FSP_FSCTL_FILE_INFO));
+        RtlCopyMemory(&LocalRsp->Rsp.QueryInformation.FileInfo,
+            &LocalCqe->Op.QueryInformation.FileInfo, sizeof(FSP_FSCTL_FILE_INFO));
     }
 
     FspIopDispatchComplete(Irp, LocalRsp);
 }
 
-static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session)
+/* 短自旋锁批量弹出 CQ 快照至内核栈，释锁后在 PASSIVE_LEVEL 完成全部 IRP（零持锁 IoCompleteRequest） */
+static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue)
 {
-    ULONG Processed = 0;
-    UINT32 rawCqTail = (UINT32)ReadAcquire(&Session->Header->CqTail);
-    UINT32 cqHead = Session->LocalCqHead;
+    ULONG TotalProcessed = 0;
+    PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
+    BOOLEAN EnteredFs = FALSE;
 
-    /* 游标单调防倒退校验（统一无符号 UINT32 模运算，RINGPOC-05）：
-     * (CqTail - LastSeenCqTail) <= (CqCapacity - (LastSeenCqTail - CqHead)) */
-    UINT32 cqDelta = rawCqTail - Session->LastSeenCqTail;
-    UINT32 alreadyUnconsumed = Session->LastSeenCqTail - cqHead;
-    UINT32 maxAdvance = (alreadyUnconsumed <= Session->CqCapacity) ?
-        (Session->CqCapacity - alreadyUnconsumed) : 0U;
-
-    if (cqDelta <= maxAdvance)
+    for (;;)
     {
-        Session->LastSeenCqTail = rawCqTail;
-    }
-    else
-    {
-        /* 非法/倒退 CqTail：进入有界故障态退出泵并终结在途 IRP，杜绝等待谓词空转（RINGPOC-05） */
-        InterlockedIncrement64(&Session->InvalidCqeDropped);
-        FspRingEnterFaulted(Session);
-        return 0;
-    }
+        FSP_RING_CQE LocalBatch[FSP_RING_CQ_DRAIN_BATCH];
+        UINT32 BatchCount = 0;
+        BOOLEAN MoreAvailable = FALSE;
+        KIRQL Irql;
 
-    UINT32 Available = Session->LastSeenCqTail - cqHead;
-    if (0 == Available)
-        return 0;
+        KeAcquireSpinLock(&Queue->CqLock, &Irql);
 
-    FsRtlEnterFileSystem();
+        UINT32 rawCqTail = (UINT32)ReadAcquire(&Queue->Header->CqTail);
+        UINT32 cqHead = Queue->LocalCqHead;
 
-    while (Processed < Available)
-    {
-        FSP_RING_CQE LocalCqe;
-        UINT32 cqIdx = cqHead & Session->CqMask;
+        UINT32 cqDelta = rawCqTail - Queue->LastSeenCqTail;
+        UINT32 alreadyUnconsumed = Queue->LastSeenCqTail - cqHead;
+        UINT32 maxAdvance = (alreadyUnconsumed <= Session->CqCapacity) ?
+            (Session->CqCapacity - alreadyUnconsumed) : 0U;
 
-        /* 整条单次复制到内核栈，绝不对共享内存二次读取（RING-01） */
-        RtlCopyMemory(&LocalCqe, &Session->CqEntries[cqIdx], sizeof(LocalCqe));
-
-        cqHead++;
-        Session->LocalCqHead = cqHead;
-        WriteRelease(&Session->Header->CqHead, (LONG)cqHead);
-        Processed++;
-
-        /* 校验所有基础与操作体保留位为 0 且 Kind 合法（RINGPOC-05） */
-        if (!FspRingValidateCqeLayout(&LocalCqe))
+        if (cqDelta <= maxAdvance)
         {
-            InterlockedIncrement64(&Session->InvalidCqeDropped);
-            continue;
+            Queue->LastSeenCqTail = rawCqTail;
+        }
+        else
+        {
+            InterlockedIncrement64(&Queue->InvalidCqeDropped);
+            FspRingEnterFaulted(Session);
+            KeReleaseSpinLock(&Queue->CqLock, Irql);
+            break;
         }
 
-        UINT32 cqeEpoch = FspRingRequestIdEpoch(LocalCqe.RequestId);
-        UINT32 cqeGen = FspRingRequestIdGeneration(LocalCqe.RequestId);
-        UINT32 slotIdx = FspRingRequestIdSlot(LocalCqe.RequestId);
-
-        if (cqeEpoch != Session->Epoch || 0 == cqeGen || slotIdx >= Session->MaxInflight)
+        UINT32 Available = Queue->LastSeenCqTail - cqHead;
+        if (0 == Available)
         {
-            InterlockedIncrement64(&Session->InvalidCqeDropped);
-            continue;
+            KeReleaseSpinLock(&Queue->CqLock, Irql);
+            break;
         }
 
-        FSP_RING_INFLIGHT_ENTRY *Entry = &Session->Inflight[slotIdx];
-        LONG expectedSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, cqeGen);
-        LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, cqeGen);
+        BatchCount = (Available > FSP_RING_CQ_DRAIN_BATCH) ? FSP_RING_CQ_DRAIN_BATCH : Available;
+        MoreAvailable = (Available > BatchCount);
 
-        /* 单字原子 CAS 同时验证 Generation 匹配并夺取唯一终结权（RING-02） */
-        LONG prevSg = InterlockedCompareExchange(&Entry->StateAndGen, completingSg, expectedSg);
-        if (prevSg != expectedSg)
+        for (UINT32 i = 0; i < BatchCount; i++)
         {
-            /* RINGPOC-02 & RINGPOC-05：处理取消过渡态 CANCELING 与等待归槽态 CANCELED_WAIT_CQE */
-            LONG cancelingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELING, cqeGen);
-            LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, cqeGen);
+            UINT32 cqIdx = (cqHead + i) & Session->CqMask;
+            RtlCopyMemory(&LocalBatch[i], &Queue->CqEntries[cqIdx], sizeof(FSP_RING_CQE));
+        }
 
-            if (prevSg == cancelingSg)
+        cqHead += BatchCount;
+        Queue->LocalCqHead = cqHead;
+        WriteRelease(&Queue->Header->CqHead, (LONG)cqHead);
+
+        KeReleaseSpinLock(&Queue->CqLock, Irql);
+
+        if (!EnteredFs)
+        {
+            FsRtlEnterFileSystem();
+            EnteredFs = TRUE;
+        }
+
+        for (UINT32 i = 0; i < BatchCount; i++)
+        {
+            const FSP_RING_CQE *LocalCqe = &LocalBatch[i];
+            TotalProcessed++;
+
+            if (!FspRingValidateCqeLayout(LocalCqe))
             {
-                if (LocalCqe.Kind != Entry->ExpectedKind)
-                {
-                    InterlockedIncrement64(&Session->InvalidCqeDropped);
-                    continue;
-                }
-                /* 取消方仍在独占摘取/完成 IRP：写入代际绑定标志 CqeReturnedGen = cqeGen，绝不提前归槽 */
-                InterlockedExchange(&Entry->CqeReturnedGen, (LONG)cqeGen);
-                KeMemoryBarrier();
-                /* 若取消方恰好刚迁到 CANCELED_WAIT_CQE，竞争唯一归槽权（不在非赢家侧覆盖 CqeReturnedGen） */
-                if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
-                    FspRingReleaseEntryAndSlot(Session, Entry);
+                InterlockedIncrement64(&Queue->InvalidCqeDropped);
                 continue;
             }
 
-            if (prevSg == canceledWaitSg)
+            UINT32 cqeEpoch = FspRingRequestIdEpoch(LocalCqe->RequestId);
+            UINT32 cqeQueue = FspRingRequestIdQueue(LocalCqe->RequestId);
+            UINT32 cqeGen = FspRingRequestIdGeneration(LocalCqe->RequestId);
+            UINT32 slotIdx = FspRingRequestIdSlot(LocalCqe->RequestId);
+
+            if (cqeEpoch != Session->Epoch ||
+                cqeQueue != Queue->QueueId ||
+                0 == cqeGen ||
+                slotIdx >= Session->MaxInflight)
             {
-                if (LocalCqe.Kind != Entry->ExpectedKind)
-                {
-                    InterlockedIncrement64(&Session->InvalidCqeDropped);
-                    continue;
-                }
-                if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
-                    FspRingReleaseEntryAndSlot(Session, Entry);
+                InterlockedIncrement64(&Queue->InvalidCqeDropped);
                 continue;
             }
 
-            InterlockedIncrement64(&Session->StaleCqeDropped);
-            continue;
+            FSP_RING_INFLIGHT_ENTRY *Entry = &Queue->Inflight[slotIdx];
+            LONG expectedSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, cqeGen);
+            LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, cqeGen);
+
+            LONG prevSg = InterlockedCompareExchange(&Entry->StateAndGen, completingSg, expectedSg);
+            if (prevSg != expectedSg)
+            {
+                LONG cancelingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELING, cqeGen);
+                LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, cqeGen);
+
+                if (prevSg == cancelingSg)
+                {
+                    if (LocalCqe->Kind != Entry->ExpectedKind)
+                    {
+                        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+                        continue;
+                    }
+                    InterlockedExchange(&Entry->CqeReturnedGen, (LONG)cqeGen);
+                    KeMemoryBarrier();
+                    if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
+                        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+                    continue;
+                }
+
+                if (prevSg == canceledWaitSg)
+                {
+                    if (LocalCqe->Kind != Entry->ExpectedKind)
+                    {
+                        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+                        continue;
+                    }
+                    if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
+                        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+                    continue;
+                }
+
+                InterlockedIncrement64(&Queue->StaleCqeDropped);
+                continue;
+            }
+
+            PIRP Irp = Entry->Irp;
+            Entry->Irp = 0;
+            InterlockedDecrement(&Queue->ActiveInflight);
+
+            if (0 != Irp)
+            {
+                IoSetTopLevelIrp(Irp);
+                if (LocalCqe->Kind != Entry->ExpectedKind)
+                {
+                    InterlockedIncrement64(&Queue->InvalidCqeDropped);
+                    Irp->IoStatus.Information = 0;
+                    FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
+                }
+                else if (FspFsctlTransactReadKind == Entry->ExpectedKind)
+                {
+                    FspRingCompleteReadIrp(Session, Queue, Irp, Entry, LocalCqe);
+                    InterlockedIncrement64(&Queue->RingCompletions);
+                }
+                else if (FspFsctlTransactWriteKind == Entry->ExpectedKind)
+                {
+                    FspRingCompleteWriteIrp(Queue, Irp, Entry, LocalCqe);
+                    InterlockedIncrement64(&Queue->RingCompletions);
+                }
+                else
+                {
+                    FspRingCompleteQueryInfoIrp(Queue, Irp, Entry, LocalCqe);
+                    InterlockedIncrement64(&Queue->RingCompletions);
+                }
+                IoSetTopLevelIrp(SavedTopLevelIrp);
+            }
+
+            FspRingReleaseEntryAndSlot(Session, Queue, Entry);
         }
 
-        PIRP Irp = Entry->Irp;
-        Entry->Irp = 0;
-        InterlockedDecrement(&Session->ActiveInflight);
-
-        if (0 != Irp)
-        {
-            IoSetTopLevelIrp(Irp);
-            if (LocalCqe.Kind != Entry->ExpectedKind)
-            {
-                InterlockedIncrement64(&Session->InvalidCqeDropped);
-                Irp->IoStatus.Information = 0;
-                FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
-            }
-            else if (FspFsctlTransactReadKind == Entry->ExpectedKind)
-            {
-                FspRingCompleteReadIrp(Session, Irp, Entry, &LocalCqe);
-                InterlockedIncrement64(&Session->RingCompletions);
-            }
-            else
-            {
-                FspRingCompleteWriteOrQueryIrp(Session, Irp, Entry, &LocalCqe);
-                InterlockedIncrement64(&Session->RingCompletions);
-            }
-            IoSetTopLevelIrp(0);
-        }
-
-        /* 数据槽仅在 IRP 完成（且 Read 数据已拷回）之后才归还空闲池（RING-02） */
-        FspRingReleaseEntryAndSlot(Session, Entry);
+        if (!MoreAvailable || 0 != ReadAcquire(&Session->Faulted))
+            break;
     }
 
-    FsRtlExitFileSystem();
-    return Processed;
+    if (EnteredFs)
+        FsRtlExitFileSystem();
+
+    return TotalProcessed;
 }
 
-/* 泵线程顺手排空因 QueryInfo 锁冲突投递到 Ioq->RetriedIoCsq 的 IRP */
 static ULONG FspRingDrainRetriedIoq(FSP_RING_SESSION *Session)
 {
     FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(Session->FsvolDeviceObject);
@@ -1001,6 +1330,7 @@ static ULONG FspRingDrainRetriedIoq(FSP_RING_SESSION *Session)
     if (0 == Count)
         return 0;
 
+    PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
     FsRtlEnterFileSystem();
     while (0 < Count--)
     {
@@ -1011,7 +1341,7 @@ static ULONG FspRingDrainRetriedIoq(FSP_RING_SESSION *Session)
         IoSetTopLevelIrp(RetriedIrp);
         FSP_FSCTL_TRANSACT_RSP *Rsp = FspIopIrpResponse(RetriedIrp);
         NTSTATUS Status = FspIopDispatchComplete(RetriedIrp, Rsp);
-        IoSetTopLevelIrp(0);
+        IoSetTopLevelIrp(SavedTopLevelIrp);
         Done++;
         if (STATUS_PENDING == Status && 0 == FirstReposted)
             FirstReposted = RetriedIrp;
@@ -1020,20 +1350,21 @@ static ULONG FspRingDrainRetriedIoq(FSP_RING_SESSION *Session)
     return Done;
 }
 
-/* 从回压队列补发 SQE */
-static ULONG FspRingPumpBackpressure(FSP_RING_SESSION *Session)
+static ULONG FspRingPumpBackpressure(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue)
 {
     ULONG Published = 0;
+    PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
 
     while (FSP_RING_STATE_ACTIVE == ReadAcquire(&Session->State) &&
-           0 < InterlockedCompareExchange(&Session->BackpressureCount, 0, 0))
+           0 < ReadAcquire(&Queue->BackpressureCount))
     {
-        PIRP Irp = IoCsqRemoveNextIrp(&Session->BackpressureCsq, 0);
+        LONG SeqBefore = ReadAcquire(&Queue->SlotReleaseSeq);
+        PIRP Irp = IoCsqRemoveNextIrp(&Queue->BackpressureCsq, 0);
         if (0 == Irp)
             break;
 
         FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
-        NTSTATUS Status = FspRingPublishIrpInternal(Session, Irp, Request, TRUE);
+        NTSTATUS Status = FspRingPublishIrpInternal(Session, Queue, Irp, Request, TRUE);
         if (STATUS_SUCCESS == Status)
         {
             Published++;
@@ -1042,21 +1373,28 @@ static ULONG FspRingPumpBackpressure(FSP_RING_SESSION *Session)
 
         if (STATUS_RETRY == Status)
         {
-            /* 槽位/SQ 仍满，放回回压队列头部（或尾部）并跳出本轮等待更多 CQE 完成 */
-            if (!NT_SUCCESS(IoCsqInsertIrpEx(&Session->BackpressureCsq, Irp, 0, 0)))
+            if (!NT_SUCCESS(IoCsqInsertIrpEx(&Queue->BackpressureCsq, Irp, 0, 0)))
+            {
                 FspIopCompleteCanceledIrp(Irp);
+                continue;
+            }
+            /* RING2C-05：若在 pop->retry 期间有槽位刚归还，立即复试闭合漏唤醒窗口 */
+            KeMemoryBarrier();
+            if (ReadAcquire(&Queue->SlotReleaseSeq) != SeqBefore)
+                continue;
             break;
         }
 
-        /* 已进入 Draining 或出现不可恢复错误 -> 唯一终结该 IRP */
         if (STATUS_CANCELLED == Status)
+        {
             FspIopCompleteCanceledIrp(Irp);
+        }
         else
         {
             FsRtlEnterFileSystem();
             IoSetTopLevelIrp(Irp);
             FspIopCompleteIrp(Irp, Status);
-            IoSetTopLevelIrp(0);
+            IoSetTopLevelIrp(SavedTopLevelIrp);
             FsRtlExitFileSystem();
         }
     }
@@ -1064,47 +1402,34 @@ static ULONG FspRingPumpBackpressure(FSP_RING_SESSION *Session)
     return Published;
 }
 
-/* 幂等排空与取消全部在途及回压 IRP（RING-02 / RING-03） */
-static VOID FspRingDrainAndCancelIrps(FSP_RING_SESSION *Session, BOOLEAN CancelAll)
+/* 取消单队列回压与在途 IRP；ReclaimSlots=FALSE 时保留数据槽不提前归还（用于存活进程 FAULTED 隔离） */
+static VOID FspRingCancelQueueIrps(
+    FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
+    BOOLEAN ReclaimSlots)
 {
     KIRQL Irql;
 
-    /* 保持 FAULTED 状态不被覆盖为 DRAINING（仅从 ACTIVE 迁至 DRAINING） */
-    InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-    if (0 != Session->Header)
-        InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-    FspRingWakeUserIfNeeded(Session, TRUE);
+    KeAcquireSpinLock(&Queue->SqLock, &Irql);
+    KeReleaseSpinLock(&Queue->SqLock, Irql);
 
-    /* 确保 PublishRundown 只等待一次，其他并发调用方等待 RundownDoneEvent */
-    if (0 == InterlockedCompareExchange(&Session->RundownOnce, 1, 0))
-    {
-        ExWaitForRundownProtectionRelease(&Session->PublishRundown);
-        KeSetEvent(&Session->RundownDoneEvent, IO_NO_INCREMENT, FALSE);
-    }
-    else
-    {
-        KeWaitForSingleObject(&Session->RundownDoneEvent, Executive, KernelMode, FALSE, 0);
-    }
-
-    /* 停止回压队列并取消其中全部尚未发布的 IRP */
-    KeAcquireSpinLock(&Session->BackpressureLock, &Irql);
-    Session->BackpressureStopped = TRUE;
-    KeReleaseSpinLock(&Session->BackpressureLock, Irql);
+    KeAcquireSpinLock(&Queue->BackpressureLock, &Irql);
+    Queue->BackpressureStopped = TRUE;
+    KeReleaseSpinLock(&Queue->BackpressureLock, Irql);
 
     PIRP BpIrp;
-    while (0 != (BpIrp = IoCsqRemoveNextIrp(&Session->BackpressureCsq, 0)))
+    while (0 != (BpIrp = IoCsqRemoveNextIrp(&Queue->BackpressureCsq, 0)))
     {
-        InterlockedIncrement64(&Session->RingCancelled);
+        InterlockedIncrement64(&Queue->RingCancelled);
         FspIopCompleteCanceledIrp(BpIrp);
     }
 
-    if (!CancelAll || 0 == Session->Inflight)
+    if (0 == Queue->Inflight)
         return;
 
-    /* 遍历 Inflight 数组，使用单字 CAS 竞争唯一终结权取消全部残留 IRP，并回收 CANCELED_WAIT_CQE 槽位 */
     for (UINT32 i = 0; i < Session->MaxInflight; i++)
     {
-        FSP_RING_INFLIGHT_ENTRY *Entry = &Session->Inflight[i];
+        FSP_RING_INFLIGHT_ENTRY *Entry = &Queue->Inflight[i];
         LONG curSg = InterlockedCompareExchange(&Entry->StateAndGen, 0, 0);
         UINT32 st = FSP_RING_GET_STATE(curSg);
         UINT32 gen = FSP_RING_GET_GEN(curSg);
@@ -1112,204 +1437,160 @@ static VOID FspRingDrainAndCancelIrps(FSP_RING_SESSION *Session, BOOLEAN CancelA
 
         if (FSP_RING_ENTRY_INFLIGHT == st)
         {
-            if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, curSg) != curSg)
+            LONG targetSg = ReclaimSlots ? completingSg :
+                FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELING, gen);
+            if (InterlockedCompareExchange(&Entry->StateAndGen, targetSg, curSg) != curSg)
                 continue;
 
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
-            InterlockedDecrement(&Session->ActiveInflight);
+            InterlockedDecrement(&Queue->ActiveInflight);
 
             if (0 != Irp)
             {
-                InterlockedIncrement64(&Session->RingCancelled);
+                InterlockedIncrement64(&Queue->RingCancelled);
                 FspIopCompleteCanceledIrp(Irp);
             }
 
-            FspRingReleaseEntryAndSlot(Session, Entry);
+            if (ReclaimSlots)
+            {
+                FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+            }
+            else
+            {
+                LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, gen);
+                InterlockedExchange(&Entry->StateAndGen, canceledWaitSg);
+            }
         }
-        else if (FSP_RING_ENTRY_CANCELED_WAIT_CQE == st || FSP_RING_ENTRY_CANCELING == st)
+        else if (ReclaimSlots &&
+                 (FSP_RING_ENTRY_CANCELED_WAIT_CQE == st || FSP_RING_ENTRY_CANCELING == st))
         {
             if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, curSg) == curSg)
-                FspRingReleaseEntryAndSlot(Session, Entry);
+                FspRingReleaseEntryAndSlot(Session, Queue, Entry);
         }
     }
-
-    FspRingMirrorStats(Session);
 }
 
-/* ==================== 异步清理工作项（嵌入式零分配，处理进程强杀或故障退出） ==================== */
+/* ==================== 异步清理工作项与轻量进程存活看门狗（热路径零唤醒） ==================== */
 
 static VOID FspRingAsyncCleanupWork(PVOID Context)
 {
     FSP_RING_SESSION *TargetSession = (FSP_RING_SESSION *)Context;
     PDEVICE_OBJECT FsvolDeviceObject = TargetSession->FsvolDeviceObject;
 
-    /* 通过统一的 RingLock 原子摘取路径销毁该会话，保证单次释放且绝不与泵线程自死锁 */
     FspRingVolumeDetachInternal(FsvolDeviceObject, TargetSession, TRUE, 0);
 
-    /* 归还工作项持有的独立 SessionRefCount 与 FsvolDeviceObject 引用，杜绝与并发 DETACH 的 UAF */
     FspRingSessionRelease(TargetSession);
     FspDeviceDereference(FsvolDeviceObject);
 }
 
-/* ==================== 内核 SPSC 泵线程 ==================== */
-
-static VOID FspRingKernelPumpThread(PVOID Context)
+static VOID FspRingProcessWatchdogThread(PVOID Context)
 {
     FSP_RING_SESSION *Session = (FSP_RING_SESSION *)Context;
     PVOID WaitObjects[3];
-    WaitObjects[0] = Session->KernelDoorbellEvent;
-    WaitObjects[1] = &Session->KernelInternalEvent;
-    WaitObjects[2] = Session->OwnerProcess;
+    WaitObjects[0] = &Session->WatchdogStopEvent;
+    WaitObjects[1] = Session->OwnerProcess;
+    WaitObjects[2] = &Session->FaultedEvent;
+    BOOLEAN FaultHandled = FALSE;
 
     for (;;)
     {
-        /* 检查守护进程是否已死亡或会话已触发非法游标故障态 */
-        BOOLEAN ProcDead = (STATUS_PENDING != PsGetProcessExitStatus(Session->OwnerProcess));
-        BOOLEAN IsFaulted = (0 != InterlockedCompareExchange(&Session->Faulted, 0, 0));
-        if (ProcDead || IsFaulted)
-        {
-            if (ProcDead)
-                InterlockedExchange(&Session->ProcessExited, 1);
-
-            /* 保持 FAULTED 状态并唯一终结全部在途与回压 IRP */
-            FspRingDrainAndCancelIrps(Session, TRUE);
-
-            if (ProcDead)
-            {
-                /* 属主进程已终止：同步停止同卷传统 IOQ 并排队嵌入式异步清理立即回收映射与池 */
-                FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(Session->FsvolDeviceObject);
-                FspIoqStop(Ext->Ioq, TRUE);
-                FspRingQueueAsyncCleanup(Session);
-            }
-            /* 若属主进程仍存活且为 FAULTED：绝不单方面解映射仍在被用户泵访问的用户视图！
-             * 保持 KernelState=FAULTED 唤醒用户泵退出，由显式 FSP_IOCTL_RING_DETACH 或句柄关闭安全解绑。 */
-            break;
-        }
-
-        ULONG Work = 0;
-        Work += FspRingDrainCqOnce(Session);
-        if (0 != InterlockedCompareExchange(&Session->Faulted, 0, 0))
-            continue; /* 立即在顶部进入有界故障退出路径 */
-
-        Work += FspRingPumpBackpressure(Session);
-        Work += FspRingDrainRetriedIoq(Session);
-
-        if (0 != Work)
-        {
-            /* 刚处理完有效流量时执行极短跨核缓存行传播微自旋，不消耗轻载 CPU */
-            BOOLEAN MoreWork = FALSE;
-            for (UINT32 Spin = 0; Spin < FSP_RING_SHORT_SPIN_ITERS; Spin++)
-            {
-                if (Session->LocalCqHead != (UINT32)ReadAcquire(&Session->Header->CqTail) ||
-                    0 != InterlockedCompareExchange(&Session->StopRequested, 0, 0) ||
-                    0 != InterlockedCompareExchange(&Session->Faulted, 0, 0))
-                {
-                    MoreWork = TRUE;
-                    break;
-                }
-                YieldProcessor();
-            }
-            if (MoreWork)
-                continue;
-        }
-
-        if (0 != InterlockedCompareExchange(&Session->StopRequested, 0, 0))
-        {
-            /* 退出前做最后一次 CQ 收割 */
-            FspRingDrainCqOnce(Session);
-            FspRingDrainRetriedIoq(Session);
-            break;
-        }
-
-        FspRingMirrorStats(Session);
-
-        /* 严格双边屏障睡眠协议（RING-04）：置标志 -> MemoryBarrier -> 复查谓词 -> Wait */
-        InterlockedExchange(&Session->Header->KernelNeedsWakeup, 1);
-        KeMemoryBarrier();
-
-        BOOLEAN HasPending =
-            (Session->LocalCqHead != (UINT32)ReadAcquire(&Session->Header->CqTail)) ||
-            (0 != InterlockedCompareExchange(&Session->StopRequested, 0, 0)) ||
-            (0 != InterlockedCompareExchange(&Session->Faulted, 0, 0)) ||
-            (STATUS_PENDING != PsGetProcessExitStatus(Session->OwnerProcess)) ||
-            (0 < FspIoqRetriedIrpCount(FspFsvolDeviceExtension(Session->FsvolDeviceObject)->Ioq));
-
-        if (!HasPending &&
-            FSP_RING_STATE_ACTIVE == ReadAcquire(&Session->State) &&
-            0 == InterlockedCompareExchange(&Session->ActiveInflight, 0, 0) &&
-            0 < InterlockedCompareExchange(&Session->BackpressureCount, 0, 0))
-        {
-            /* 全部在途已完成，所有数据槽必全空闲，立即唤醒续发回压队列 */
-            HasPending = TRUE;
-        }
-
-        if (HasPending)
-        {
-            InterlockedExchange(&Session->Header->KernelNeedsWakeup, 0);
-            continue;
-        }
-
+        ULONG ObjCount = FaultHandled ? 2U : 3U;
         NTSTATUS WaitStatus = KeWaitForMultipleObjects(
-            3, WaitObjects, WaitAny, Executive, KernelMode, FALSE, 0, 0);
+            ObjCount, WaitObjects, WaitAny, Executive, KernelMode, FALSE, 0, 0);
 
-        InterlockedExchange(&Session->Header->KernelNeedsWakeup, 0);
+        if (STATUS_WAIT_0 == WaitStatus)
+            break;
+
+        if (STATUS_WAIT_1 == WaitStatus ||
+            STATUS_PENDING != PsGetProcessExitStatus(Session->OwnerProcess))
+        {
+            InterlockedExchange(&Session->ProcessExited, 1);
+            InterlockedExchange(&Session->StopRequested, 1);
+            InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
+            FspRingWakeAllQueuesForStop(Session);
+
+            FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(Session->FsvolDeviceObject);
+            FspIoqStop(Ext->Ioq, TRUE);
+            FspRingQueueAsyncCleanup(Session);
+            break;
+        }
 
         if (STATUS_WAIT_2 == WaitStatus)
-            continue; /* 下一轮顶部立即进入 OwnerProcess 退出清理 */
+        {
+            FaultHandled = TRUE;
+            if (0 != Session->Queues)
+            {
+                for (UINT32 q = 0; q < Session->QueueCount; q++)
+                    FspRingCancelQueueIrps(Session, &Session->Queues[q], FALSE);
+            }
+            continue;
+        }
     }
 
-    FspRingMirrorStats(Session);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 /* ==================== 会话销毁（仅由唯一摘取者调用，PASSIVE_LEVEL） ==================== */
 
-static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *OutFinalStats)
+static VOID FspRingDestroySession(
+    FSP_FSVOL_DEVICE_EXTENSION *Ext,
+    FSP_RING_SESSION *Session,
+    BOOLEAN Published,
+    FSP_RING_STATS *OutFinalStats)
 {
-    /* 1. 严格停机顺序：保留 FAULTED 不被覆盖，仅从 ACTIVE 迁至 DRAINING 并唤醒用户与内核泵 */
-    InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-    if (0 != Session->Header)
-        InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-    FspRingWakeUserIfNeeded(Session, TRUE);
-    KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-
-    /* 2. 若守护进程仍存活且泵线程在运行，先冲刷已交付 CQE（最多等待 100ms 直到 ActiveInflight 归零） */
-    if (0 != Session->PumpThreadObject &&
-        0 == InterlockedCompareExchange(&Session->ProcessExited, 0, 0) &&
-        0 != Session->OwnerProcess &&
-        STATUS_PENDING == PsGetProcessExitStatus(Session->OwnerProcess))
-    {
-        for (UINT32 i = 0; i < 100; i++)
-        {
-            if (0 == InterlockedCompareExchange(&Session->ActiveInflight, 0, 0))
-                break;
-            KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-            LARGE_INTEGER Delay;
-            Delay.QuadPart = -10000LL; /* 1 ms */
-            KeDelayExecutionThread(KernelMode, FALSE, &Delay);
-        }
-    }
-
-    /* 3. 关闭 PublishRundown，确保绝不再有新发布者进入，再停止并等待内核泵线程彻底退出 */
-    FspRingDrainAndCancelIrps(Session, FALSE);
+    if (Published)
+        FspRingBeginDrainAllQueues(Session);
+    else
+        InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
 
     InterlockedExchange(&Session->StopRequested, 1);
-    KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-    if (0 != Session->PumpThreadObject)
+    FspRingWakeAllQueuesForStop(Session);
+
+    if (Published)
     {
-        KeWaitForSingleObject(Session->PumpThreadObject, Executive, KernelMode, FALSE, 0);
-        ObDereferenceObject(Session->PumpThreadObject);
-        Session->PumpThreadObject = 0;
+        if (0 != Ext->RingPublishRundown)
+            ExWaitForRundownProtectionReleaseCacheAware(Ext->RingPublishRundown);
+        if (0 != Ext->RingDoorbellRundown)
+            ExWaitForRundownProtectionReleaseCacheAware(Ext->RingDoorbellRundown);
+        Ext->RingRundownNeedsReinit = TRUE;
     }
 
-    /* 4. 终结全部剩余 IRP 并回收所有槽位（含 CANCELED_WAIT_CQE），随后采集权威最终统计 */
-    FspRingDrainAndCancelIrps(Session, TRUE);
+    KeSetEvent(&Session->WatchdogStopEvent, IO_NO_INCREMENT, FALSE);
+    if (0 != Session->WatchdogThreadObject)
+    {
+        KeWaitForSingleObject(Session->WatchdogThreadObject, Executive, KernelMode, FALSE, 0);
+        ObDereferenceObject(Session->WatchdogThreadObject);
+        Session->WatchdogThreadObject = 0;
+    }
 
-    if (0 != OutFinalStats)
-        FspRingSnapshotStats(Session, OutFinalStats);
+    /* 仅对已发布会话执行 CQ 冲刷与 IRP 取消（RING2C-01：绝不对未发布/未映射队列解引用空 Header 或未初始化 CSQ） */
+    if (Published && 0 != Session->Queues)
+    {
+        if (0 == ReadAcquire(&Session->ProcessExited) &&
+            0 == ReadAcquire(&Session->Faulted) &&
+            0 != Session->OwnerProcess &&
+            STATUS_PENDING == PsGetProcessExitStatus(Session->OwnerProcess))
+        {
+            for (UINT32 q = 0; q < Session->QueueCount; q++)
+            {
+                if (Session->Queues[q].Initialized && 0 != Session->Queues[q].Header)
+                    FspRingDrainCqOnce(Session, &Session->Queues[q]);
+            }
+            FspRingDrainRetriedIoq(Session);
+        }
 
-    /* 3. 安全解绑用户态视图（仅在 OwnerProcess 仍存活时经公开 ZwUnmapViewOfSection 解映射） */
+        for (UINT32 q = 0; q < Session->QueueCount; q++)
+        {
+            if (Session->Queues[q].Initialized)
+                FspRingCancelQueueIrps(Session, &Session->Queues[q], TRUE);
+        }
+
+        FspRingMirrorStats(Session);
+        if (0 != OutFinalStats)
+            FspRingSnapshotStats(Session, OutFinalStats);
+    }
+
     if (0 != Session->UserViewBase && 0 != Session->OwnerProcess)
     {
         if (STATUS_PENDING == PsGetProcessExitStatus(Session->OwnerProcess))
@@ -1325,7 +1606,6 @@ static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *Out
         Session->UserViewBase = 0;
     }
 
-    /* 4. 按严格逆序释放锁定 MDL、内核系统视图与 Section 对象 */
     if (0 != Session->SectionMdl)
     {
         MmUnlockPages(Session->SectionMdl);
@@ -1344,16 +1624,16 @@ static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *Out
         Session->SectionObject = 0;
     }
 
-    /* 5. 释放事件对象与进程对象 */
-    if (0 != Session->UserWakeEvent)
+    if (0 != Session->Queues)
     {
-        ObDereferenceObject(Session->UserWakeEvent);
-        Session->UserWakeEvent = 0;
-    }
-    if (0 != Session->KernelDoorbellEvent)
-    {
-        ObDereferenceObject(Session->KernelDoorbellEvent);
-        Session->KernelDoorbellEvent = 0;
+        for (UINT32 q = 0; q < Session->QueueCount; q++)
+        {
+            if (0 != Session->Queues[q].UserWakeEvent)
+            {
+                ObDereferenceObject(Session->Queues[q].UserWakeEvent);
+                Session->Queues[q].UserWakeEvent = 0;
+            }
+        }
     }
     if (0 != Session->OwnerProcess)
     {
@@ -1361,7 +1641,6 @@ static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *Out
         Session->OwnerProcess = 0;
     }
 
-    /* 6. 释放卷持有的 SessionRefCount（待任何排队中的异步清理工作项一并释放后才真正 FspFree） */
     FspRingSessionRelease(Session);
 }
 
@@ -1375,20 +1654,21 @@ VOID FspRingVolumeStop(PDEVICE_OBJECT FsvolDeviceObject, BOOLEAN CancelIrps)
 
     if (CancelIrps)
     {
+        /* RING2C-02：在 RingLock 下先关闭新 ATTACH 准入，再摘除已发布会话 */
+        KIRQL Irql;
+        KeAcquireSpinLock(&Ext->RingLock, &Irql);
+        Ext->RingStopped = TRUE;
+        KeReleaseSpinLock(&Ext->RingLock, Irql);
+
         FspRingVolumeDetachInternal(FsvolDeviceObject, 0, TRUE, 0);
         return;
     }
 
-    /* STOP0：通过卷级自旋锁原子获取 rundown 引用，安全通知 Draining 并唤醒用户态（RINGPOC-01） */
-    FSP_RING_SESSION *Session = FspRingAcquireSessionRef(Ext);
+    FSP_RING_SESSION *Session = FspRingAcquirePublishRef(Ext);
     if (0 != Session)
     {
-        InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-        if (0 != Session->Header)
-            InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-        FspRingWakeUserIfNeeded(Session, TRUE);
-        KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-        ExReleaseRundownProtection(&Session->PublishRundown);
+        FspRingBeginDrainAllQueues(Session);
+        FspRingReleasePublishRef(Ext);
     }
 }
 
@@ -1404,16 +1684,36 @@ static VOID FspRingVolumeDetachInternal(
         return;
 
     KIRQL Irql;
+    BOOLEAN WaitOtherDetach = FALSE;
+    FSP_RING_SESSION *Session = 0;
+
     KeAcquireSpinLock(&Ext->RingLock, &Irql);
-    FSP_RING_SESSION *Session = Ext->RingSession;
-    if (0 != Session && (0 == TargetSession || Session == (FSP_RING_SESSION *)TargetSession))
-        Ext->RingSession = 0;
-    else
-        Session = 0;
+    if (0 != Ext->RingSession && (0 == TargetSession || Ext->RingSession == (FSP_RING_SESSION *)TargetSession))
+    {
+        Session = Ext->RingSession;
+        WritePointerRelease((PVOID volatile *)&Ext->RingSession, 0);
+        Ext->RingDetaching = TRUE;
+        KeClearEvent(&Ext->RingDetachDoneEvent);
+    }
+    else if (Ext->RingDetaching)
+    {
+        WaitOtherDetach = TRUE;
+    }
     KeReleaseSpinLock(&Ext->RingLock, Irql);
 
     if (0 != Session)
-        FspRingDestroySession(Session, OutFinalStats);
+    {
+        FspRingDestroySession(Ext, Session, TRUE, OutFinalStats);
+
+        KeAcquireSpinLock(&Ext->RingLock, &Irql);
+        Ext->RingDetaching = FALSE;
+        KeSetEvent(&Ext->RingDetachDoneEvent, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&Ext->RingLock, Irql);
+    }
+    else if (WaitOtherDetach && 0 == TargetSession)
+    {
+        KeWaitForSingleObject(&Ext->RingDetachDoneEvent, Executive, KernelMode, FALSE, 0);
+    }
 }
 
 VOID FspRingVolumeDetach(PDEVICE_OBJECT FsvolDeviceObject, BOOLEAN CancelIrps)
@@ -1421,7 +1721,33 @@ VOID FspRingVolumeDetach(PDEVICE_OBJECT FsvolDeviceObject, BOOLEAN CancelIrps)
     FspRingVolumeDetachInternal(FsvolDeviceObject, 0, CancelIrps, 0);
 }
 
-/* ==================== 控制面 IOCTL 实现 ==================== */
+VOID FspRingVolumeFini(PDEVICE_OBJECT FsvolDeviceObject)
+{
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!Ext->InitDoneRing)
+        return;
+
+    KIRQL Irql;
+    KeAcquireSpinLock(&Ext->RingLock, &Irql);
+    Ext->RingStopped = TRUE;
+    KeReleaseSpinLock(&Ext->RingLock, Irql);
+
+    FspRingVolumeDetachInternal(FsvolDeviceObject, 0, TRUE, 0);
+
+    if (0 != Ext->RingPublishRundown)
+    {
+        ExFreeCacheAwareRundownProtection(Ext->RingPublishRundown);
+        Ext->RingPublishRundown = 0;
+    }
+    if (0 != Ext->RingDoorbellRundown)
+    {
+        ExFreeCacheAwareRundownProtection(Ext->RingDoorbellRundown);
+        Ext->RingDoorbellRundown = 0;
+    }
+    Ext->RingRundownNeedsReinit = FALSE;
+}
+
+/* ==================== 控制面与 FastIo Doorbell 核心 ==================== */
 
 static NTSTATUS FspRingIoctlQueryCaps(PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -1435,8 +1761,11 @@ static NTSTATUS FspRingIoctlQueryCaps(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         FSP_RING_CAP_READ_WRITE_QINFO |
         FSP_RING_CAP_LARGE_SLOTS |
         FSP_RING_CAP_EVENT_DOORBELL |
-        FSP_RING_CAP_DIAG_COUNTERS;
-    Caps->MaxQueues = 1;
+        FSP_RING_CAP_DIAG_COUNTERS |
+        FSP_RING_CAP_MULTI_QUEUE |
+        FSP_RING_CAP_FASTIO_INLINE;
+    Caps->MaxQueues = FSP_RING_MAX_QUEUES;
+    Caps->DefaultQueues = FSP_RING_DEFAULT_QUEUES;
     Caps->MinQueueDepth = FSP_RING_MIN_QUEUE_DEPTH;
     Caps->MaxQueueDepth = FSP_RING_MAX_QUEUE_DEPTH;
     Caps->DefaultQueueDepth = FSP_RING_DEFAULT_QUEUE_DEPTH;
@@ -1468,7 +1797,6 @@ static NTSTATUS FspRingIoctlAttach(
     if (!Ext->InitDoneRing)
         return STATUS_INVALID_DEVICE_STATE;
 
-    /* 仅允许创建该卷的控制句柄拥有进程附着（RING-03） */
     if (0 != Ext->VolumeOwnerProcessId && PsGetCurrentProcessId() != Ext->VolumeOwnerProcessId)
         return STATUS_ACCESS_DENIED;
 
@@ -1477,7 +1805,11 @@ static NTSTATUS FspRingIoctlAttach(
 
     if (FSP_RING_PROTOCOL_VERSION != In.Version)
         return STATUS_REVISION_MISMATCH;
-    if (0 != In.Flags)
+    if (0 != In.Flags || 0 != In.Reserved0)
+        return STATUS_INVALID_PARAMETER;
+
+    UINT32 QueueCount = (0 == In.QueueCount) ? FSP_RING_DEFAULT_QUEUES : In.QueueCount;
+    if (QueueCount < FSP_RING_MIN_QUEUES || QueueCount > FSP_RING_MAX_QUEUES)
         return STATUS_INVALID_PARAMETER;
 
     UINT32 SqDepth = (0 == In.SqDepth) ? FSP_RING_DEFAULT_QUEUE_DEPTH : In.SqDepth;
@@ -1493,13 +1825,21 @@ static NTSTATUS FspRingIoctlAttach(
         return STATUS_INVALID_PARAMETER;
     if (LargeSlots < FSP_RING_MIN_LARGE_SLOTS || LargeSlots > FSP_RING_MAX_LARGE_SLOTS)
         return STATUS_INVALID_PARAMETER;
-    if (0 == In.UserWakeEventHandle || 0 == In.KernelDoorbellEventHandle)
-        return STATUS_INVALID_HANDLE;
 
-    /* 计算页对齐 Section 偏移表（防整数溢出） */
+    for (UINT32 q = 0; q < QueueCount; q++)
+    {
+        if (0 == In.UserWakeEventHandles[q])
+            return STATUS_INVALID_HANDLE;
+    }
+    for (UINT32 q = QueueCount; q < FSP_RING_MAX_QUEUES; q++)
+    {
+        if (0 != In.UserWakeEventHandles[q])
+            return STATUS_INVALID_PARAMETER;
+    }
+
     SIZE_T SqBytes = 0, CqBytes = 0, SmallBytes = 0, LargeBytes = 0;
     SIZE_T SqOffset = FSP_RING_PAGE_SIZE;
-    SIZE_T CqOffset = 0, SmallOffset = 0, LargeOffset = 0, TotalSize = 0;
+    SIZE_T CqOffset = 0, SmallOffset = 0, LargeOffset = 0, QueueStride = 0, TotalSize = 0;
 
     if (!NT_SUCCESS(RtlSizeTMult(SqDepth, sizeof(FSP_RING_SQE), &SqBytes)) ||
         !NT_SUCCESS(RtlSizeTMult(CqDepth, sizeof(FSP_RING_CQE), &CqBytes)) ||
@@ -1513,10 +1853,11 @@ static NTSTATUS FspRingIoctlAttach(
     if (!NT_SUCCESS(RtlSizeTAdd(SqOffset, SqBytes, &CqOffset)) ||
         !NT_SUCCESS(RtlSizeTAdd(CqOffset, CqBytes, &SmallOffset)) ||
         !NT_SUCCESS(RtlSizeTAdd(SmallOffset, SmallBytes, &LargeOffset)) ||
-        !NT_SUCCESS(RtlSizeTAdd(LargeOffset, LargeBytes, &TotalSize)))
+        !NT_SUCCESS(RtlSizeTAdd(LargeOffset, LargeBytes, &QueueStride)) ||
+        !NT_SUCCESS(RtlSizeTMult(QueueStride, QueueCount, &TotalSize)))
         return STATUS_INTEGER_OVERFLOW;
 
-    if (TotalSize > (256ULL * 1024ULL * 1024ULL)) /* 上限保护 256 MiB */
+    if (TotalSize > FSP_RING_MAX_SECTION_SIZE)
         return STATUS_INSUFFICIENT_RESOURCES;
 
     if (!FspDeviceReference(FsvolDeviceObject))
@@ -1526,18 +1867,17 @@ static NTSTATUS FspRingIoctlAttach(
     FSP_RING_SESSION *Session = 0;
     HANDLE SectionHandle = 0;
     HANDLE ThreadHandle = 0;
-    BOOLEAN DeviceRefTransferred = FALSE;
     BOOLEAN AttachingReserved = FALSE;
+    BOOLEAN DeviceRefTransferred = FALSE;
     UINT32 NextEpoch = 0;
     KIRQL Irql;
 
-    /* RINGPOC-03：仅在短自旋锁内检查并预约 RingAttaching，立刻释放锁回到 PASSIVE_LEVEL 执行所有 WDK DDI！ */
     KeAcquireSpinLock(&Ext->RingLock, &Irql);
-    if (Ext->VolumeDeleted || FspIoqStopped(Ext->Ioq))
+    if (Ext->VolumeDeleted || Ext->RingStopped || FspIoqStopped(Ext->Ioq))
     {
         Status = STATUS_CANCELLED;
     }
-    else if (0 != Ext->RingSession || Ext->RingAttaching)
+    else if (0 != Ext->RingSession || Ext->RingAttaching || Ext->RingDetaching)
     {
         Status = STATUS_ALREADY_COMMITTED;
     }
@@ -1557,6 +1897,27 @@ static NTSTATUS FspRingIoctlAttach(
 
     ASSERT(PASSIVE_LEVEL == KeGetCurrentIrql());
 
+    if (0 == Ext->RingPublishRundown)
+    {
+        Ext->RingPublishRundown = ExAllocateCacheAwareRundownProtection(
+            NonPagedPoolNx, FSP_ALLOC_INTERNAL_TAG);
+        if (0 == Ext->RingPublishRundown)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail_passive;
+        }
+    }
+    if (0 == Ext->RingDoorbellRundown)
+    {
+        Ext->RingDoorbellRundown = ExAllocateCacheAwareRundownProtection(
+            NonPagedPoolNx, FSP_ALLOC_INTERNAL_TAG);
+        if (0 == Ext->RingDoorbellRundown)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail_passive;
+        }
+    }
+
     Session = (FSP_RING_SESSION *)FspAllocNonPaged(sizeof(*Session));
     if (0 == Session)
     {
@@ -1571,88 +1932,104 @@ static NTSTATUS FspRingIoctlAttach(
     Session->OwnerProcess = PsGetCurrentProcess();
     ObReferenceObject(Session->OwnerProcess);
     Session->OwnerProcessId = PsGetCurrentProcessId();
+    Session->QueueCount = QueueCount;
+    Session->MaxInflight = SqDepth;
 
-    ExInitializeRundownProtection(&Session->PublishRundown);
-    KeInitializeEvent(&Session->RundownDoneEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&Session->KernelInternalEvent, SynchronizationEvent, FALSE);
-    ExInitializeFastMutex(&Session->SqLock);
-    KeInitializeSpinLock(&Session->PoolLock);
-    KeInitializeSpinLock(&Session->BackpressureLock);
-    InitializeListHead(&Session->BackpressureList);
-    IoCsqInitializeEx(&Session->BackpressureCsq,
-        FspRingBpInsertIrpEx,
-        FspRingBpRemoveIrp,
-        FspRingBpPeekNextIrp,
-        FspRingBpAcquireLock,
-        FspRingBpReleaseLock,
-        FspRingBpCompleteCanceledIrp);
+    KeInitializeEvent(&Session->WatchdogStopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Session->FaultedEvent, NotificationEvent, FALSE);
 
-    /* 在 PASSIVE_LEVEL 锁外捕获最小权限自动复位事件对象（RING-03 / RINGPOC-03） */
-    Status = ObReferenceObjectByHandle(
-        (HANDLE)(UINT_PTR)In.UserWakeEventHandle,
-        EVENT_MODIFY_STATE,
-        *ExEventObjectType,
-        UserMode,
-        (PVOID *)&Session->UserWakeEvent,
-        0);
-    if (!NT_SUCCESS(Status))
-        goto fail_passive;
-    if (SynchronizationEvent != Session->UserWakeEvent->Header.Type)
-    {
-        Status = STATUS_INVALID_PARAMETER;
-        goto fail_passive;
-    }
-
-    Status = ObReferenceObjectByHandle(
-        (HANDLE)(UINT_PTR)In.KernelDoorbellEventHandle,
-        SYNCHRONIZE,
-        *ExEventObjectType,
-        UserMode,
-        (PVOID *)&Session->KernelDoorbellEvent,
-        0);
-    if (!NT_SUCCESS(Status))
-        goto fail_passive;
-    if (SynchronizationEvent != Session->KernelDoorbellEvent->Header.Type)
-    {
-        Status = STATUS_INVALID_PARAMETER;
-        goto fail_passive;
-    }
-
-    /* 分配内核私有 Inflight 表与 O(1) 空闲栈 */
-    UINT32 MaxInflight = SqDepth;
-    Session->MaxInflight = MaxInflight;
-    Session->Inflight = (FSP_RING_INFLIGHT_ENTRY *)FspAllocNonPaged(
-        sizeof(FSP_RING_INFLIGHT_ENTRY) * MaxInflight);
-    Session->FreeInflightStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * MaxInflight);
-    Session->FreeSmallStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * SmallSlots);
-    Session->FreeLargeStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * LargeSlots);
-    if (0 == Session->Inflight || 0 == Session->FreeInflightStack ||
-        0 == Session->FreeSmallStack || 0 == Session->FreeLargeStack)
+    /* RING2C-07：显式 64 B 运行时对齐分配每队列结构体数组 */
+    Session->QueuesRaw = FspAllocNonPaged(sizeof(FSP_RING_QUEUE) * QueueCount + FSP_RING_CACHELINE_SIZE);
+    if (0 == Session->QueuesRaw)
     {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto fail_passive;
     }
+    Session->Queues = (FSP_RING_QUEUE *)(((UINT_PTR)Session->QueuesRaw + (FSP_RING_CACHELINE_SIZE - 1U)) &
+                                         ~(UINT_PTR)(FSP_RING_CACHELINE_SIZE - 1U));
+    RtlZeroMemory(Session->Queues, sizeof(FSP_RING_QUEUE) * QueueCount);
 
-    RtlZeroMemory(Session->Inflight, sizeof(FSP_RING_INFLIGHT_ENTRY) * MaxInflight);
-    for (UINT32 i = 0; i < MaxInflight; i++)
+    /* RING2C-01：先无失败地完整初始化全部队列的锁、链表、事件与 CSQ，再执行可能失败的引用与分配 */
+    for (UINT32 q = 0; q < QueueCount; q++)
     {
-        Session->Inflight[i].SlotIndex = i;
-        Session->Inflight[i].Generation = 0;
-        Session->Inflight[i].DataSlotId = FSP_RING_SLOT_NONE;
-        Session->Inflight[i].StateAndGen = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_FREE, 0);
-        Session->FreeInflightStack[i] = MaxInflight - 1U - i;
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        Q->QueueId = q;
+        KeInitializeSpinLock(&Q->SqLock);
+        KeInitializeSpinLock(&Q->CqLock);
+        KeInitializeSpinLock(&Q->PoolLock);
+        KeInitializeSpinLock(&Q->BackpressureLock);
+        InitializeListHead(&Q->BackpressureList);
+        KeInitializeEvent(&Q->StopWaitEvent, NotificationEvent, FALSE);
+        IoCsqInitializeEx(&Q->BackpressureCsq,
+            FspRingBpInsertIrpEx,
+            FspRingBpRemoveIrp,
+            FspRingBpPeekNextIrp,
+            FspRingBpAcquireLock,
+            FspRingBpReleaseLock,
+            FspRingBpCompleteCanceledIrp);
+        Q->Initialized = TRUE;
     }
-    Session->FreeInflightTop = MaxInflight;
 
-    for (UINT32 i = 0; i < SmallSlots; i++)
-        Session->FreeSmallStack[i] = SmallSlots - 1U - i;
-    Session->FreeSmallTop = SmallSlots;
+    for (UINT32 q = 0; q < QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
 
-    for (UINT32 i = 0; i < LargeSlots; i++)
-        Session->FreeLargeStack[i] = LargeSlots - 1U - i;
-    Session->FreeLargeTop = LargeSlots;
+        Status = ObReferenceObjectByHandle(
+            (HANDLE)(UINT_PTR)In.UserWakeEventHandles[q],
+            EVENT_MODIFY_STATE | SYNCHRONIZE,
+            *ExEventObjectType,
+            UserMode,
+            (PVOID *)&Q->UserWakeEvent,
+            0);
+        if (!NT_SUCCESS(Status))
+            goto fail_passive;
+        if (SynchronizationEvent != Q->UserWakeEvent->Header.Type)
+        {
+            Status = STATUS_INVALID_PARAMETER;
+            goto fail_passive;
+        }
+        /* RING2C-08：拒绝多队列绑定同一个底层事件对象，防止跨队列误消费唤醒信号 */
+        for (UINT32 prev = 0; prev < q; prev++)
+        {
+            if (Q->UserWakeEvent == Session->Queues[prev].UserWakeEvent)
+            {
+                Status = STATUS_INVALID_PARAMETER;
+                goto fail_passive;
+            }
+        }
 
-    /* 在 PASSIVE_LEVEL 锁外创建单一驱动自有 PAGE_READWRITE Section（RING-03 / RING-12 / RINGPOC-03） */
+        Q->Inflight = (FSP_RING_INFLIGHT_ENTRY *)FspAllocNonPaged(
+            sizeof(FSP_RING_INFLIGHT_ENTRY) * SqDepth);
+        Q->FreeInflightStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * SqDepth);
+        Q->FreeSmallStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * SmallSlots);
+        Q->FreeLargeStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * LargeSlots);
+        if (0 == Q->Inflight || 0 == Q->FreeInflightStack ||
+            0 == Q->FreeSmallStack || 0 == Q->FreeLargeStack)
+        {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail_passive;
+        }
+
+        RtlZeroMemory(Q->Inflight, sizeof(FSP_RING_INFLIGHT_ENTRY) * SqDepth);
+        for (UINT32 i = 0; i < SqDepth; i++)
+        {
+            Q->Inflight[i].SlotIndex = i;
+            Q->Inflight[i].Generation = 0;
+            Q->Inflight[i].DataSlotId = FSP_RING_SLOT_NONE;
+            Q->Inflight[i].StateAndGen = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_FREE, 0);
+            Q->FreeInflightStack[i] = SqDepth - 1U - i;
+        }
+        Q->FreeInflightTop = SqDepth;
+
+        for (UINT32 i = 0; i < SmallSlots; i++)
+            Q->FreeSmallStack[i] = SmallSlots - 1U - i;
+        Q->FreeSmallTop = SmallSlots;
+
+        for (UINT32 i = 0; i < LargeSlots; i++)
+            Q->FreeLargeStack[i] = LargeSlots - 1U - i;
+        Q->FreeLargeTop = LargeSlots;
+    }
+
     OBJECT_ATTRIBUTES ObjAttr;
     LARGE_INTEGER SectionMaxSize;
     SectionMaxSize.QuadPart = (LONGLONG)TotalSize;
@@ -1687,7 +2064,6 @@ static NTSTATUS FspRingIoctlAttach(
     if (!NT_SUCCESS(Status))
         goto fail_passive;
 
-    /* 锁定 Section 物理页并以 MdlMappingNoExecute 获取常驻内核系统地址（HVCI 合规） */
     Session->SectionMdl = IoAllocateMdl(
         Session->KernelSectionView, (ULONG)TotalSize, FALSE, FALSE, 0);
     if (0 == Session->SectionMdl)
@@ -1716,12 +2092,11 @@ static NTSTATUS FspRingIoctlAttach(
         goto fail_passive;
     }
 
-    /* 先将整块共享区清零再映射至用户态，杜绝任何内核信息泄露 */
     RtlZeroMemory(Session->KernelViewBase, TotalSize);
 
-    /* 填充内核私有权威元数据与共享区 Header */
     Session->Epoch = NextEpoch;
     Session->SectionSize = TotalSize;
+    Session->QueueStride = QueueStride;
     Session->SqCapacity = SqDepth;
     Session->SqMask = SqDepth - 1U;
     Session->CqCapacity = CqDepth;
@@ -1734,29 +2109,38 @@ static NTSTATUS FspRingIoctlAttach(
     Session->CqOffset = CqOffset;
     Session->SmallSlotsOffset = SmallOffset;
     Session->LargeSlotsOffset = LargeOffset;
-
-    Session->Header = (FSP_RING_QUEUE_HEADER *)((PUINT8)Session->KernelViewBase + Session->HeaderOffset);
     Session->SharedStats = (FSP_RING_STATS *)((PUINT8)Session->KernelViewBase + Session->StatsOffset);
-    Session->SqEntries = (FSP_RING_SQE *)((PUINT8)Session->KernelViewBase + Session->SqOffset);
-    Session->CqEntries = (FSP_RING_CQE *)((PUINT8)Session->KernelViewBase + Session->CqOffset);
 
-    Session->Header->Magic = FSP_RING_MAGIC;
-    Session->Header->Version = FSP_RING_PROTOCOL_VERSION;
-    Session->Header->QueueId = 0;
-    Session->Header->SqCapacity = SqDepth;
-    Session->Header->SqMask = SqDepth - 1U;
-    Session->Header->CqCapacity = CqDepth;
-    Session->Header->CqMask = CqDepth - 1U;
-    Session->Header->SmallSlotCount = SmallSlots;
-    Session->Header->SmallSlotSize = FSP_RING_SMALL_SLOT_SIZE;
-    Session->Header->LargeSlotCount = LargeSlots;
-    Session->Header->LargeSlotSize = FSP_RING_LARGE_SLOT_SIZE;
-    Session->Header->Epoch = Session->Epoch;
-    Session->Header->KernelState = FSP_RING_STATE_ACTIVE;
-    Session->Header->UserState = FSP_RING_USER_INIT;
+    for (UINT32 q = 0; q < QueueCount; q++)
+    {
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        UINT64 BaseOff = (UINT64)q * (UINT64)QueueStride;
+        PUINT8 BasePtr = (PUINT8)Session->KernelViewBase + BaseOff;
+
+        Q->QueueBaseOffset = BaseOff;
+        Q->SmallSlotsBaseOffset = BaseOff + SmallOffset;
+        Q->LargeSlotsBaseOffset = BaseOff + LargeOffset;
+        Q->Header = (FSP_RING_QUEUE_HEADER *)(BasePtr + FSP_RING_HEADER_OFFSET);
+        Q->SqEntries = (FSP_RING_SQE *)(BasePtr + SqOffset);
+        Q->CqEntries = (FSP_RING_CQE *)(BasePtr + CqOffset);
+
+        Q->Header->Magic = FSP_RING_MAGIC;
+        Q->Header->Version = FSP_RING_PROTOCOL_VERSION;
+        Q->Header->QueueId = q;
+        Q->Header->SqCapacity = SqDepth;
+        Q->Header->SqMask = SqDepth - 1U;
+        Q->Header->CqCapacity = CqDepth;
+        Q->Header->CqMask = CqDepth - 1U;
+        Q->Header->SmallSlotCount = SmallSlots;
+        Q->Header->SmallSlotSize = FSP_RING_SMALL_SLOT_SIZE;
+        Q->Header->LargeSlotCount = LargeSlots;
+        Q->Header->LargeSlotSize = FSP_RING_LARGE_SLOT_SIZE;
+        Q->Header->Epoch = Session->Epoch;
+        Q->Header->KernelState = FSP_RING_STATE_ACTIVE;
+        Q->Header->UserState = FSP_RING_USER_INIT;
+    }
     Session->State = FSP_RING_STATE_ACTIVE;
 
-    /* 映射共享 Section 至当前用户态文件系统进程（PAGE_READWRITE, ViewUnmap） */
     SIZE_T UserViewSize = TotalSize;
     Status = ZwMapViewOfSection(
         SectionHandle,
@@ -1774,14 +2158,13 @@ static NTSTATUS FspRingIoctlAttach(
     if (!NT_SUCCESS(Status))
         goto fail_passive;
 
-    /* 启动单一内核 SPSC 泵线程 */
     Status = PsCreateSystemThread(
         &ThreadHandle,
         THREAD_ALL_ACCESS,
         0,
         0,
         0,
-        FspRingKernelPumpThread,
+        FspRingProcessWatchdogThread,
         Session);
     if (!NT_SUCCESS(Status))
         goto fail_passive;
@@ -1791,12 +2174,11 @@ static NTSTATUS FspRingIoctlAttach(
         SYNCHRONIZE,
         *PsThreadType,
         KernelMode,
-        (PVOID *)&Session->PumpThreadObject,
+        (PVOID *)&Session->WatchdogThreadObject,
         0);
     if (!NT_SUCCESS(Status))
     {
-        InterlockedExchange(&Session->StopRequested, 1);
-        KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Session->WatchdogStopEvent, IO_NO_INCREMENT, FALSE);
         (VOID)ZwWaitForSingleObject(ThreadHandle, FALSE, 0);
         ZwClose(ThreadHandle);
         ThreadHandle = 0;
@@ -1805,12 +2187,13 @@ static NTSTATUS FspRingIoctlAttach(
     ZwClose(ThreadHandle);
     ThreadHandle = 0;
 
-    /* RINGPOC-01：先完整填好返回结构体，再在短自旋锁下发布 RingSession，杜绝发布后访问已释放 Session */
     FSP_RING_ATTACH_OUT LocalOut;
     RtlZeroMemory(&LocalOut, sizeof(LocalOut));
     LocalOut.Version = FSP_RING_PROTOCOL_VERSION;
     LocalOut.Epoch = Session->Epoch;
+    LocalOut.QueueCount = QueueCount;
     LocalOut.SectionSize = TotalSize;
+    LocalOut.QueueStride = QueueStride;
     LocalOut.UserMappingAddress = (UINT64)(UINT_PTR)Session->UserViewBase;
     LocalOut.HeaderOffset = Session->HeaderOffset;
     LocalOut.StatsOffset = Session->StatsOffset;
@@ -1825,16 +2208,22 @@ static NTSTATUS FspRingIoctlAttach(
     LocalOut.LargeSlotCount = LargeSlots;
     LocalOut.LargeSlotSize = FSP_RING_LARGE_SLOT_SIZE;
 
-    KeAcquireSpinLock(&Ext->RingLock, &Irql);
-    if (Ext->VolumeDeleted || FspIoqStopped(Ext->Ioq))
+    /* RING2C-06：仅对已经历 ExWaitForRundownProtectionReleaseCacheAware 的 rundown 执行 ReInitialize */
+    if (Ext->RingRundownNeedsReinit)
     {
-        Ext->RingAttaching = FALSE;
-        AttachingReserved = FALSE;
+        ExReInitializeRundownProtectionCacheAware(Ext->RingPublishRundown);
+        ExReInitializeRundownProtectionCacheAware(Ext->RingDoorbellRundown);
+        Ext->RingRundownNeedsReinit = FALSE;
+    }
+
+    KeAcquireSpinLock(&Ext->RingLock, &Irql);
+    if (Ext->VolumeDeleted || Ext->RingStopped || FspIoqStopped(Ext->Ioq))
+    {
         Status = STATUS_CANCELLED;
     }
     else
     {
-        Ext->RingSession = Session;
+        WritePointerRelease((PVOID volatile *)&Ext->RingSession, Session);
         Ext->RingAttaching = FALSE;
         AttachingReserved = FALSE;
     }
@@ -1851,6 +2240,12 @@ fail_passive:
     if (0 != SectionHandle)
         ZwClose(SectionHandle);
 
+    if (0 != Session)
+        FspRingDestroySession(Ext, Session, FALSE, 0);
+    else if (!DeviceRefTransferred)
+        FspDeviceDereference(FsvolDeviceObject);
+
+    /* RING2C-02：待未发布会话回滚彻底完成后再释放 RingAttaching 预约 */
     if (AttachingReserved)
     {
         KeAcquireSpinLock(&Ext->RingLock, &Irql);
@@ -1858,12 +2253,335 @@ fail_passive:
         KeReleaseSpinLock(&Ext->RingLock, Irql);
     }
 
-    if (0 != Session)
-        FspRingDestroySession(Session, 0);
-    else if (!DeviceRefTransferred)
-        FspDeviceDereference(FsvolDeviceObject);
-
     return Status;
+}
+
+static NTSTATUS FspRingDoorbellCore(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    const FSP_RING_DOORBELL_IN *In,
+    FSP_RING_DOORBELL_OUT *Out,
+    BOOLEAN IsFastIo)
+{
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!Ext->InitDoneRing)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    UINT32 Flags = In->Flags;
+    UINT32 QueueId = In->QueueId;
+
+    if (0 != In->Reserved0 || 0 != (Flags & ~FSP_RING_DOORBELL_VALID_FLAGS))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_RING_SESSION *Session = FspRingAcquireDoorbellRef(Ext);
+    if (0 == Session)
+        return STATUS_DEVICE_NOT_CONNECTED;
+
+    BOOLEAN AllQueues =
+        (0 != (Flags & FSP_RING_DOORBELL_FLAG_ALL_QUEUES)) ||
+        (FSP_RING_QUEUE_ALL == QueueId);
+
+    if (AllQueues && 0 != (Flags & FSP_RING_DOORBELL_FLAG_WAIT_SQ))
+    {
+        FspRingReleaseDoorbellRef(Ext);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!AllQueues && QueueId >= Session->QueueCount)
+    {
+        FspRingReleaseDoorbellRef(Ext);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    FSP_RING_QUEUE *TargetQ = &Session->Queues[AllQueues ? 0U : QueueId];
+    InterlockedIncrement64(&TargetQ->DoorbellCalls);
+    if (IsFastIo)
+        InterlockedIncrement64(&TargetQ->FastIoDoorbellCalls);
+
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (0 != (Flags & FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN))
+        FspRingBeginDrainAllQueues(Session);
+
+    if (0 != (Flags & FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST))
+    {
+        UINT32 qStart = AllQueues ? 0U : QueueId;
+        UINT32 qEnd = AllQueues ? Session->QueueCount : (QueueId + 1U);
+        BOOLEAN CancelledOne = FALSE;
+
+        for (UINT32 q = qStart; q < qEnd && !CancelledOne; q++)
+        {
+            FSP_RING_QUEUE *Q = &Session->Queues[q];
+            for (UINT32 i = 0; i < Session->MaxInflight; i++)
+            {
+                FSP_RING_INFLIGHT_ENTRY *Entry = &Q->Inflight[i];
+                LONG curSg = InterlockedCompareExchange(&Entry->StateAndGen, 0, 0);
+                if (FSP_RING_ENTRY_INFLIGHT != FSP_RING_GET_STATE(curSg))
+                    continue;
+
+                UINT32 gen = FSP_RING_GET_GEN(curSg);
+                LONG cancelingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELING, gen);
+                if (InterlockedCompareExchange(&Entry->StateAndGen, cancelingSg, curSg) == curSg)
+                {
+                    PIRP CancelIrp = Entry->Irp;
+                    Entry->Irp = 0;
+                    InterlockedDecrement(&Q->ActiveInflight);
+                    if (0 != CancelIrp)
+                    {
+                        InterlockedIncrement64(&Q->RingCancelled);
+                        FspIopCompleteCanceledIrp(CancelIrp);
+                    }
+
+                    LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, gen);
+                    LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, gen);
+                    InterlockedExchange(&Entry->StateAndGen, canceledWaitSg);
+                    KeMemoryBarrier();
+                    if (InterlockedCompareExchange(&Entry->CqeReturnedGen, 0, (LONG)gen) == (LONG)gen)
+                    {
+                        if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
+                            FspRingReleaseEntryAndSlot(Session, Q, Entry);
+                    }
+                    CancelledOne = TRUE;
+                    break;
+                }
+            }
+        }
+    }
+
+    ULONG DrainedCount = 0;
+
+    if (0 != (Flags & (FSP_RING_DOORBELL_FLAG_DRAIN_CQ | FSP_RING_DOORBELL_FLAG_WAKE)))
+    {
+        if (AllQueues)
+        {
+            for (UINT32 q = 0; q < Session->QueueCount; q++)
+            {
+                FSP_RING_QUEUE *Q = &Session->Queues[q];
+                DrainedCount += FspRingDrainCqOnce(Session, Q);
+                if (0 == ReadAcquire(&Session->Faulted))
+                    (VOID)FspRingPumpBackpressure(Session, Q);
+            }
+        }
+        else
+        {
+            DrainedCount += FspRingDrainCqOnce(Session, TargetQ);
+            if (0 == ReadAcquire(&Session->Faulted))
+                (VOID)FspRingPumpBackpressure(Session, TargetQ);
+        }
+
+        if (0 != FspIoqRetriedIrpCount(Ext->Ioq))
+            (VOID)FspRingDrainRetriedIoq(Session);
+    }
+
+    if (0 != (Flags & FSP_RING_DOORBELL_FLAG_WAIT_SQ))
+    {
+        /* RING2C-08：强制每队列仅允许单 WAIT_SQ 等待者，杜绝多等待者互清 UserNeedsWakeup */
+        if (0 != InterlockedCompareExchange(&TargetQ->WaitSqActive, 1, 0))
+        {
+            FspRingReleaseDoorbellRef(Ext);
+            return STATUS_DEVICE_BUSY;
+        }
+
+        /* RING2C-12：单独 WAIT_SQ 若发现未消费 CQE 也先内联排空，绝不遗留未处理完成项 */
+        if (0 == (Flags & (FSP_RING_DOORBELL_FLAG_DRAIN_CQ | FSP_RING_DOORBELL_FLAG_WAKE)) &&
+            TargetQ->LocalCqHead != (UINT32)ReadAcquire(&TargetQ->Header->CqTail))
+        {
+            DrainedCount += FspRingDrainCqOnce(Session, TargetQ);
+            if (0 == ReadAcquire(&Session->Faulted))
+                (VOID)FspRingPumpBackpressure(Session, TargetQ);
+        }
+
+        UINT32 curSqHead = (UINT32)ReadAcquire(&TargetQ->Header->SqHead);
+        BOOLEAN HasNewSq =
+            ((UINT32)ReadAcquire(&TargetQ->PublishedSqTail) != curSqHead) ||
+            (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State)) ||
+            (0 != ReadAcquire(&Session->StopRequested)) ||
+            (0 != ReadAcquire(&Session->Faulted));
+
+        /* 仅当本轮刚完成 >= 2 条批量 CQE（高 QD 饱和态）时执行极短跨核传播微复检（32 次 pause ~0.5us）；
+         * 轻载 (200 IOPS)、中载 (2000 IOPS) 与 QD1 单条路径严格 0 自旋，杜绝空转。 */
+        if (!HasNewSq && DrainedCount >= 2U)
+        {
+            for (UINT32 sp = 0; sp < 32U; sp++)
+            {
+                YieldProcessor();
+                if ((UINT32)ReadAcquire(&TargetQ->PublishedSqTail) != curSqHead ||
+                    FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State))
+                {
+                    HasNewSq = TRUE;
+                    break;
+                }
+            }
+        }
+
+        if (!HasNewSq)
+        {
+            InterlockedExchange(&TargetQ->Header->UserNeedsWakeup, 1);
+            KeMemoryBarrier();
+
+            if (0 < ReadAcquire(&TargetQ->BackpressureCount))
+                (VOID)FspRingPumpBackpressure(Session, TargetQ);
+
+            curSqHead = (UINT32)ReadAcquire(&TargetQ->Header->SqHead);
+            HasNewSq =
+                ((UINT32)ReadAcquire(&TargetQ->PublishedSqTail) != curSqHead) ||
+                (TargetQ->LocalCqHead != (UINT32)ReadAcquire(&TargetQ->Header->CqTail)) ||
+                (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State)) ||
+                (0 != ReadAcquire(&Session->StopRequested)) ||
+                (0 != ReadAcquire(&Session->Faulted));
+
+            if (HasNewSq)
+            {
+                InterlockedExchange(&TargetQ->Header->UserNeedsWakeup, 0);
+            }
+            else
+            {
+                PVOID WaitObjects[2];
+                WaitObjects[0] = TargetQ->UserWakeEvent;
+                WaitObjects[1] = &TargetQ->StopWaitEvent;
+
+                /* 有界等待（上限 1000 ms，对齐 WinFsp TransactTimeout）并在等待期间退出临界区，
+                 * 确保空闲等待绝不阻碍 TerminateProcess 正常内核 APC 与线程终止。 */
+                UINT32 EffectiveTimeoutMs =
+                    (0 == In->TimeoutMs || In->TimeoutMs > 1000U) ? 1000U : In->TimeoutMs;
+                LARGE_INTEGER Timeout;
+                Timeout.QuadPart = -(LONGLONG)EffectiveTimeoutMs * 10000LL;
+                UINT64 ExpirationTime = KeQueryInterruptTime() + (UINT64)EffectiveTimeoutMs * 10000ULL;
+
+                BOOLEAN LeftFs = KeAreApcsDisabled();
+                if (LeftFs)
+                    FsRtlExitFileSystem();
+
+                for (;;)
+                {
+                    NTSTATUS WaitStatus = KeWaitForMultipleObjects(
+                        2, WaitObjects, WaitAny, Executive, KernelMode, TRUE, &Timeout, 0);
+
+                    if (STATUS_ALERTED == WaitStatus)
+                    {
+                        if (PsIsThreadTerminating(PsGetCurrentThread()) ||
+                            FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State) ||
+                            0 != ReadAcquire(&Session->StopRequested) ||
+                            0 != ReadAcquire(&Session->Faulted))
+                        {
+                            Status = STATUS_CANCELLED;
+                            break;
+                        }
+                        if ((UINT32)ReadAcquire(&TargetQ->PublishedSqTail) !=
+                            (UINT32)ReadAcquire(&TargetQ->Header->SqHead))
+                            break;
+                        UINT64 Now = KeQueryInterruptTime();
+                        if (ExpirationTime <= Now)
+                            break;
+                        Timeout.QuadPart = (LONGLONG)Now - (LONGLONG)ExpirationTime;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (LeftFs)
+                    FsRtlEnterFileSystem();
+
+                InterlockedExchange(&TargetQ->Header->UserNeedsWakeup, 0);
+            }
+        }
+
+        InterlockedExchange(&TargetQ->WaitSqActive, 0);
+    }
+
+    if (0 != Out)
+    {
+        RtlZeroMemory(Out, sizeof(*Out));
+        Out->KernelState = ReadAcquire(&Session->State);
+        Out->QueueCount = Session->QueueCount;
+        FspRingSnapshotStats(Session, &Out->Stats);
+    }
+
+    FspRingReleaseDoorbellRef(Ext);
+    return Status;
+}
+
+BOOLEAN FspRingFastDoorbell(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PVOID InputBuffer,
+    ULONG InputBufferLength,
+    PVOID OutputBuffer,
+    ULONG OutputBufferLength,
+    PIO_STATUS_BLOCK IoStatus)
+{
+    FSP_RING_DOORBELL_IN LocalIn;
+    FSP_RING_DOORBELL_OUT LocalOut;
+    BOOLEAN WantOut = (0 != OutputBuffer && OutputBufferLength >= sizeof(FSP_RING_DOORBELL_OUT));
+    KPROCESSOR_MODE PrevMode = ExGetPreviousMode();
+
+    RtlZeroMemory(&LocalIn, sizeof(LocalIn));
+    if (0 != InputBufferLength)
+    {
+        if (0 == InputBuffer || InputBufferLength < sizeof(FSP_RING_DOORBELL_IN))
+        {
+            IoStatus->Status = STATUS_INVALID_PARAMETER;
+            IoStatus->Information = 0;
+            return TRUE;
+        }
+        try
+        {
+            if (UserMode == PrevMode)
+                ProbeForRead(InputBuffer, sizeof(LocalIn), 1);
+            RtlCopyMemory(&LocalIn, InputBuffer, sizeof(LocalIn));
+        }
+        except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            IoStatus->Status = GetExceptionCode();
+            IoStatus->Information = 0;
+            return TRUE;
+        }
+    }
+    else
+    {
+        LocalIn.Flags = FSP_RING_DOORBELL_FLAG_WAKE | FSP_RING_DOORBELL_FLAG_ALL_QUEUES;
+        LocalIn.QueueId = FSP_RING_QUEUE_ALL;
+    }
+
+    if (WantOut && UserMode == PrevMode)
+    {
+        try
+        {
+            ProbeForWrite(OutputBuffer, sizeof(LocalOut), 1);
+        }
+        except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            IoStatus->Status = GetExceptionCode();
+            IoStatus->Information = 0;
+            return TRUE;
+        }
+    }
+
+    NTSTATUS Status = FspRingDoorbellCore(
+        FsvolDeviceObject,
+        &LocalIn,
+        WantOut ? &LocalOut : 0,
+        TRUE);
+
+    if (NT_SUCCESS(Status) && WantOut)
+    {
+        try
+        {
+            RtlCopyMemory(OutputBuffer, &LocalOut, sizeof(LocalOut));
+            IoStatus->Status = STATUS_SUCCESS;
+            IoStatus->Information = sizeof(LocalOut);
+        }
+        except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            IoStatus->Status = GetExceptionCode();
+            IoStatus->Information = 0;
+        }
+    }
+    else
+    {
+        IoStatus->Status = Status;
+        IoStatus->Information = 0;
+    }
+
+    return TRUE;
 }
 
 static NTSTATUS FspRingIoctlDoorbell(
@@ -1871,94 +2589,41 @@ static NTSTATUS FspRingIoctlDoorbell(
     PIRP Irp,
     PIO_STACK_LOCATION IrpSp)
 {
-    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
-    if (!Ext->InitDoneRing)
-        return STATUS_INVALID_DEVICE_STATE;
+    FSP_RING_DOORBELL_IN LocalIn;
+    RtlZeroMemory(&LocalIn, sizeof(LocalIn));
 
-    UINT32 Flags = FSP_RING_DOORBELL_FLAG_WAKE;
-    if (IrpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(FSP_RING_DOORBELL_IN))
+    if (0 != IrpSp->Parameters.DeviceIoControl.InputBufferLength)
     {
-        const FSP_RING_DOORBELL_IN *In = (const FSP_RING_DOORBELL_IN *)Irp->AssociatedIrp.SystemBuffer;
-        Flags = In->Flags;
+        if (IrpSp->Parameters.DeviceIoControl.InputBufferLength < sizeof(FSP_RING_DOORBELL_IN))
+            return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(&LocalIn, Irp->AssociatedIrp.SystemBuffer, sizeof(LocalIn));
+    }
+    else
+    {
+        LocalIn.Flags = FSP_RING_DOORBELL_FLAG_WAKE | FSP_RING_DOORBELL_FLAG_ALL_QUEUES;
+        LocalIn.QueueId = FSP_RING_QUEUE_ALL;
     }
 
-    /* RINGPOC-01：卷级自旋锁原子化取会话指针 + 取 rundown 引用 */
-    FSP_RING_SESSION *Session = FspRingAcquireSessionRef(Ext);
-    if (0 == Session)
-        return STATUS_DEVICE_NOT_CONNECTED;
+    BOOLEAN WantOut = (IrpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(FSP_RING_DOORBELL_OUT));
+    FSP_RING_DOORBELL_OUT LocalOut;
 
-    InterlockedIncrement64(&Session->DoorbellCalls);
+    NTSTATUS Status = FspRingDoorbellCore(
+        FsvolDeviceObject,
+        &LocalIn,
+        WantOut ? &LocalOut : 0,
+        FALSE);
 
-    /* 两阶段优雅停机阶段 1 —— 置 DRAINING（保留 FAULTED）、同步等待 SqLock 临界区清空新 SQE 发布，再唤醒用户泵 */
-    if (0 != (Flags & FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN))
+    if (NT_SUCCESS(Status) && WantOut)
     {
-        InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-        if (0 != Session->Header)
-            InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
-        /* 同步等待任何已进入 SqLock 准备写 SQE 的发布者退出；此后绝不再有新 SQE 写入 */
-        ExAcquireFastMutex(&Session->SqLock);
-        ExReleaseFastMutex(&Session->SqLock);
-        FspRingWakeUserIfNeeded(Session, TRUE);
-        KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-    }
-
-    if (0 != (Flags & FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST))
-    {
-        /* RINGPOC-02：取消方先原子 CAS 进入 CANCELING 独占过渡态，安全摘取并完成 IRP 后才开放归槽权 */
-        for (UINT32 i = 0; i < Session->MaxInflight; i++)
-        {
-            FSP_RING_INFLIGHT_ENTRY *Entry = &Session->Inflight[i];
-            LONG curSg = InterlockedCompareExchange(&Entry->StateAndGen, 0, 0);
-            if (FSP_RING_ENTRY_INFLIGHT != FSP_RING_GET_STATE(curSg))
-                continue;
-            UINT32 gen = FSP_RING_GET_GEN(curSg);
-            LONG cancelingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELING, gen);
-            if (InterlockedCompareExchange(&Entry->StateAndGen, cancelingSg, curSg) == curSg)
-            {
-                PIRP CancelIrp = Entry->Irp;
-                Entry->Irp = 0;
-                InterlockedDecrement(&Session->ActiveInflight);
-                if (0 != CancelIrp)
-                {
-                    InterlockedIncrement64(&Session->RingCancelled);
-                    FspIopCompleteCanceledIrp(CancelIrp);
-                }
-
-                /* 独占阶段完成：迁至 CANCELED_WAIT_CQE；仅当 CqeReturnedGen 精确等于本代际 gen 时消费归槽（无跨代际竞争） */
-                LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, gen);
-                LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, gen);
-                InterlockedExchange(&Entry->StateAndGen, canceledWaitSg);
-                KeMemoryBarrier();
-                if (InterlockedCompareExchange(&Entry->CqeReturnedGen, 0, (LONG)gen) == (LONG)gen)
-                {
-                    if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
-                        FspRingReleaseEntryAndSlot(Session, Entry);
-                }
-                break;
-            }
-        }
-    }
-    if (0 != (Flags & (FSP_RING_DOORBELL_FLAG_WAKE | FSP_RING_DOORBELL_FLAG_DRAIN_CQ)))
-    {
-        InterlockedIncrement64(&Session->KernelWakeupsSignaled);
-        KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
-    }
-
-    if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(FSP_RING_DOORBELL_OUT))
-    {
-        FSP_RING_DOORBELL_OUT *Out = (FSP_RING_DOORBELL_OUT *)Irp->AssociatedIrp.SystemBuffer;
-        RtlZeroMemory(Out, sizeof(*Out));
-        Out->KernelState = ReadAcquire(&Session->State);
-        FspRingSnapshotStats(Session, &Out->Stats);
-        Irp->IoStatus.Information = sizeof(*Out);
+        RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &LocalOut, sizeof(LocalOut));
+        Irp->IoStatus.Information = sizeof(LocalOut);
     }
     else
     {
         Irp->IoStatus.Information = 0;
     }
 
-    ExReleaseRundownProtection(&Session->PublishRundown);
-    return STATUS_SUCCESS;
+    return Status;
 }
 
 static NTSTATUS FspRingIoctlDetach(

@@ -65,6 +65,30 @@ BOOLEAN FspFastIoDeviceControl(
     FSP_ENTER_BOOL(PAGED_CODE());
         /* cannot use FSP_ENTER_FIO() because it only supports fsvol devices */
 
+    if (FSP_IOCTL_RING_DOORBELL == IoControlCode)
+    {
+        Result = DEBUGTEST(50) &&
+            CanWait &&
+            FspFsctlDeviceExtensionKind == FspDeviceExtension(DeviceObject)->Kind &&
+            0 != FileObject->FsContext2;
+        if (!Result)
+            FSP_RETURN();
+
+        ASSERT(0 == IoGetTopLevelIrp());
+        IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
+
+        Result = FspRingFastDoorbell(
+            FileObject->FsContext2,
+            InputBuffer,
+            InputBufferLength,
+            OutputBuffer,
+            OutputBufferLength,
+            IoStatus);
+
+        IoSetTopLevelIrp(0);
+        FSP_RETURN();
+    }
+
     Result = DEBUGTEST(50) &&
         CanWait &&
         FSP_IOCTL_TRANSACT == IoControlCode &&

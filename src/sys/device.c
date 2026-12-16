@@ -447,8 +447,14 @@ static NTSTATUS FspFsvolDeviceInit(PDEVICE_OBJECT DeviceObject)
 
     /* initialize FSP-Ring v1 state */
     KeInitializeSpinLock(&FsvolDeviceExtension->RingLock);
+    KeInitializeEvent(&FsvolDeviceExtension->RingDetachDoneEvent, NotificationEvent, TRUE);
     FsvolDeviceExtension->RingSession = 0;
+    FsvolDeviceExtension->RingPublishRundown = 0;
+    FsvolDeviceExtension->RingDoorbellRundown = 0;
     FsvolDeviceExtension->RingAttaching = FALSE;
+    FsvolDeviceExtension->RingDetaching = FALSE;
+    FsvolDeviceExtension->RingStopped = FALSE;
+    FsvolDeviceExtension->RingRundownNeedsReinit = FALSE;
     FsvolDeviceExtension->RingEpochSeq = 0;
     FsvolDeviceExtension->InitDoneRing = 1;
 
@@ -499,9 +505,9 @@ static VOID FspFsvolDeviceFini(PDEVICE_OBJECT DeviceObject)
     if (FsvolDeviceExtension->InitDoneSec)
         FspMetaCacheDelete(FsvolDeviceExtension->SecurityCache);
 
-    /* detach any lingering FSP-Ring v1 session before deleting Ioq */
+    /* detach any lingering FSP-Ring v1 session and free rundown state before deleting Ioq */
     if (FsvolDeviceExtension->InitDoneRing)
-        FspRingVolumeDetach(DeviceObject, TRUE);
+        FspRingVolumeFini(DeviceObject);
 
     /* delete the Ioq */
     if (FsvolDeviceExtension->InitDoneIoq)

@@ -85,6 +85,10 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
         {
             if (0 == wcscmp(argp[0], L"--ring"))
                 EnableRing = TRUE;
+            else if (0 == wcscmp(argp[0], L"--ring-queues"))
+                argtol(RingConfig.QueueCount);
+            else if (0 == wcsncmp(argp[0], L"--ring-queues=", 14))
+                RingConfig.QueueCount = wcstol_deflt(argp[0] + 14, RingConfig.QueueCount);
             else if (0 == wcscmp(argp[0], L"--ring-depth"))
             {
                 ULONG Depth = 0;
@@ -279,11 +283,12 @@ usage:
         "    -u \\Server\\Share    [UNC prefix (single backslash)]\n"
         "    -m MountPoint       [X:|* (required if no UNC prefix)]\n"
         "    --ring              [enable FSP-Ring v1 shared-memory transport]\n"
-        "    --ring-depth N      [SQ/CQ ring depth (power of 2, 16..1024)]\n"
-        "    --ring-small-slots N [64 KiB data slot count (1..256)]\n"
-        "    --ring-large-slots N [1 MiB data slot count (1..32)]\n"
+        "    --ring-queues N     [SPSC queue count (1..16, default 4; also --ring-queues=N)]\n"
+        "    --ring-depth N      [SQ/CQ ring depth per queue (power of 2, 16..1024)]\n"
+        "    --ring-small-slots N [64 KiB data slot count per queue (1..256)]\n"
+        "    --ring-large-slots N [1 MiB data slot count per queue (1..32)]\n"
         "    --ring-stats Path   [write JSON ring counters on clean stop]\n"
-        "    --ring-fi-bad-cqe   [fault-inject 4 invalid/stale/dup CQEs once]\n";
+        "    --ring-fi-bad-cqe   [fault-inject 5 invalid/stale/dup CQEs once]\n";
 
     fail(usage, L"" PROGNAME);
 
