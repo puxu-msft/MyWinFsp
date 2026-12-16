@@ -24,6 +24,7 @@
 #include <sddl.h>
 #include <VersionHelpers.h>
 #include <cassert>
+#include <cstdio>
 #include <map>
 #include <unordered_map>
 
@@ -382,6 +383,12 @@ typedef struct _MEMFS
 #endif
     UINT16 VolumeLabelLength;
     WCHAR VolumeLabel[32];
+#if !defined(MEMFS_NO_RING)
+    BOOLEAN RingEnabled;
+    FSP_RING_CLIENT_CONFIG RingConfig;
+    FSP_RING_CLIENT *RingClient;
+    PWSTR RingStatsPath;
+#endif
 } MEMFS;
 
 static inline
@@ -2527,8 +2534,128 @@ NTSTATUS MemfsCreateFunnel(
     return STATUS_SUCCESS;
 }
 
+#if !defined(MEMFS_NO_RING)
+static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
+{
+    FspServiceLog(EVENTLOG_INFORMATION_TYPE,
+        L"FSP-Ring stats: Routed=%llu (Read=%llu Write=%llu QueryInfo=%llu) "
+        L"Completions=%llu Cancelled=%llu Fallback=%llu Doorbell=%llu "
+        L"SlotExhausted=%llu StaleCqe=%llu InvalidCqe=%llu "
+        L"ActiveInflight=%lu SmallInUse=%lu LargeInUse=%lu",
+        (unsigned long long)Stats->RingRequestsRouted,
+        (unsigned long long)Stats->ReadRequestsRouted,
+        (unsigned long long)Stats->WriteRequestsRouted,
+        (unsigned long long)Stats->QueryInfoRequestsRouted,
+        (unsigned long long)Stats->RingCompletions,
+        (unsigned long long)Stats->RingCancelled,
+        (unsigned long long)Stats->FallbackCount,
+        (unsigned long long)Stats->DoorbellCalls,
+        (unsigned long long)Stats->SlotExhausted,
+        (unsigned long long)Stats->StaleCqeDropped,
+        (unsigned long long)Stats->InvalidCqeDropped,
+        (unsigned long)Stats->ActiveInflight,
+        (unsigned long)Stats->SmallSlotsInUse,
+        (unsigned long)Stats->LargeSlotsInUse);
+
+    if (0 == Memfs->RingStatsPath || L'\0' == Memfs->RingStatsPath[0])
+        return;
+
+    char JsonBuf[1024];
+    int Len = snprintf(JsonBuf, sizeof(JsonBuf),
+        "{\n"
+        "  \"RingRequestsRouted\": %llu,\n"
+        "  \"ReadRequestsRouted\": %llu,\n"
+        "  \"WriteRequestsRouted\": %llu,\n"
+        "  \"QueryInfoRequestsRouted\": %llu,\n"
+        "  \"RingCompletions\": %llu,\n"
+        "  \"RingCancelled\": %llu,\n"
+        "  \"FallbackCount\": %llu,\n"
+        "  \"DoorbellCalls\": %llu,\n"
+        "  \"SlotExhausted\": %llu,\n"
+        "  \"StaleCqeDropped\": %llu,\n"
+        "  \"InvalidCqeDropped\": %llu,\n"
+        "  \"UserWakeupsSignaled\": %llu,\n"
+        "  \"KernelWakeupsSignaled\": %llu,\n"
+        "  \"ActiveInflight\": %lu,\n"
+        "  \"SmallSlotsInUse\": %lu,\n"
+        "  \"LargeSlotsInUse\": %lu\n"
+        "}\n",
+        (unsigned long long)Stats->RingRequestsRouted,
+        (unsigned long long)Stats->ReadRequestsRouted,
+        (unsigned long long)Stats->WriteRequestsRouted,
+        (unsigned long long)Stats->QueryInfoRequestsRouted,
+        (unsigned long long)Stats->RingCompletions,
+        (unsigned long long)Stats->RingCancelled,
+        (unsigned long long)Stats->FallbackCount,
+        (unsigned long long)Stats->DoorbellCalls,
+        (unsigned long long)Stats->SlotExhausted,
+        (unsigned long long)Stats->StaleCqeDropped,
+        (unsigned long long)Stats->InvalidCqeDropped,
+        (unsigned long long)Stats->UserWakeupsSignaled,
+        (unsigned long long)Stats->KernelWakeupsSignaled,
+        (unsigned long)Stats->ActiveInflight,
+        (unsigned long)Stats->SmallSlotsInUse,
+        (unsigned long)Stats->LargeSlotsInUse);
+    if (Len <= 0)
+        return;
+
+    HANDLE hFile = CreateFileW(Memfs->RingStatsPath, GENERIC_WRITE, FILE_SHARE_READ, 0,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (INVALID_HANDLE_VALUE != hFile)
+    {
+        DWORD Written = 0;
+        WriteFile(hFile, JsonBuf, (DWORD)Len, &Written, 0);
+        CloseHandle(hFile);
+    }
+}
+
+NTSTATUS MemfsConfigureRing(
+    MEMFS *Memfs,
+    const FSP_RING_CLIENT_CONFIG *Config,
+    PWSTR StatsOutputPath)
+{
+    if (0 == Memfs)
+        return STATUS_INVALID_PARAMETER;
+
+    Memfs->RingEnabled = TRUE;
+    if (0 != Config)
+        Memfs->RingConfig = *Config;
+    else
+        memset(&Memfs->RingConfig, 0, sizeof(Memfs->RingConfig));
+
+    if (0 != Memfs->RingStatsPath)
+    {
+        free(Memfs->RingStatsPath);
+        Memfs->RingStatsPath = 0;
+    }
+    if (0 != StatsOutputPath && L'\0' != StatsOutputPath[0])
+    {
+        size_t Size = (wcslen(StatsOutputPath) + 1) * sizeof(WCHAR);
+        Memfs->RingStatsPath = (PWSTR)malloc(Size);
+        if (0 == Memfs->RingStatsPath)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        memcpy(Memfs->RingStatsPath, StatsOutputPath, Size);
+    }
+
+    return STATUS_SUCCESS;
+}
+#endif
+
 VOID MemfsDelete(MEMFS *Memfs)
 {
+#if !defined(MEMFS_NO_RING)
+    if (0 != Memfs->RingClient)
+    {
+        FspRingClientDelete(Memfs->RingClient);
+        Memfs->RingClient = 0;
+    }
+    if (0 != Memfs->RingStatsPath)
+    {
+        free(Memfs->RingStatsPath);
+        Memfs->RingStatsPath = 0;
+    }
+#endif
+
     FspFileSystemDelete(Memfs->FileSystem);
 
     MemfsFileNodeMapDelete(Memfs->FileNodeMap);
@@ -2538,15 +2665,63 @@ VOID MemfsDelete(MEMFS *Memfs)
 
 NTSTATUS MemfsStart(MEMFS *Memfs)
 {
+    NTSTATUS Result;
+
 #ifdef MEMFS_SLOWIO
     Memfs->SlowioThreadsRunning = 0;
 #endif
 
-    return FspFileSystemStartDispatcher(Memfs->FileSystem, 0);
+    Result = FspFileSystemStartDispatcher(Memfs->FileSystem, 0);
+    if (!NT_SUCCESS(Result))
+        return Result;
+
+#if !defined(MEMFS_NO_RING)
+    if (Memfs->RingEnabled)
+    {
+        FSP_RING_CAPS Caps;
+        memset(&Caps, 0, sizeof(Caps));
+        Result = FspRingQueryCaps(Memfs->FileSystem->VolumeHandle, &Caps);
+        if (!NT_SUCCESS(Result))
+        {
+            FspFileSystemStopDispatcher(Memfs->FileSystem);
+            return Result;
+        }
+
+        Result = FspRingClientCreate(Memfs->FileSystem, &Memfs->RingConfig, &Memfs->RingClient);
+        if (!NT_SUCCESS(Result))
+        {
+            FspFileSystemStopDispatcher(Memfs->FileSystem);
+            return Result;
+        }
+
+        Result = FspRingClientStart(Memfs->RingClient);
+        if (!NT_SUCCESS(Result))
+        {
+            FspRingClientDelete(Memfs->RingClient);
+            Memfs->RingClient = 0;
+            FspFileSystemStopDispatcher(Memfs->FileSystem);
+            return Result;
+        }
+    }
+#endif
+
+    return STATUS_SUCCESS;
 }
 
 VOID MemfsStop(MEMFS *Memfs)
 {
+#if !defined(MEMFS_NO_RING)
+    if (0 != Memfs->RingClient)
+    {
+        FSP_RING_STATS FinalStats;
+        memset(&FinalStats, 0, sizeof(FinalStats));
+        (VOID)FspRingClientStop(Memfs->RingClient, &FinalStats);
+        MemfsWriteRingStats(Memfs, &FinalStats);
+        FspRingClientDelete(Memfs->RingClient);
+        Memfs->RingClient = 0;
+    }
+#endif
+
     FspFileSystemStopDispatcher(Memfs->FileSystem);
 
 #ifdef MEMFS_SLOWIO

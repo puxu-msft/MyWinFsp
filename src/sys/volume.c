@@ -359,6 +359,7 @@ static NTSTATUS FspVolumeCreateNoLock(
     FsvolDeviceExtension->FsctlDeviceObject = FsctlDeviceObject;
     FsvolDeviceExtension->FsvrtDeviceObject = FsvrtDeviceObject;
     FsvolDeviceExtension->FsvolDeviceObject = FsvolDeviceObject;
+    FsvolDeviceExtension->VolumeOwnerProcessId = PsGetCurrentProcessId();
     FsvolDeviceExtension->VolumeParams = VolumeParams;
     if (FILE_DEVICE_NETWORK_FILE_SYSTEM == FsctlDeviceObject->DeviceType)
         RtlInitUnicodeString(&FsvolDeviceExtension->VolumePrefix,
@@ -431,6 +432,9 @@ VOID FspVolumeDelete(
     FSP_FILE_NODE **FileNodes;
     ULONG FileNodeCount, Index;
     NTSTATUS Result;
+
+    /* detach and cancel any active FSP-Ring v1 session */
+    FspRingVolumeDetach(FsvolDeviceObject, TRUE);
 
     /* stop the I/O queue */
     FspIoqStop(FsvolDeviceExtension->Ioq, TRUE);
@@ -1344,6 +1348,8 @@ NTSTATUS FspVolumeStop(
      * - Finally the file system process issues an FSP_FSCTL_STOP control code
      * which stops the (already stopped) IOQ and cancels all IRP's.
      */
+    FspRingVolumeStop(FsvolDeviceObject,
+        FSP_FSCTL_STOP == IrpSp->Parameters.FileSystemControl.FsControlCode);
     FspIoqStop(FsvolDeviceExtension->Ioq,
         FSP_FSCTL_STOP == IrpSp->Parameters.FileSystemControl.FsControlCode);
 

@@ -38,6 +38,20 @@ static ULONG wcstol_deflt(wchar_t *w, ULONG deflt)
     return L'\0' != w[0] && L'\0' == *endp ? ul : deflt;
 }
 
+static HANDLE g_StopEventHandle = 0;
+static HANDLE g_StopWatcherThread = 0;
+
+static DWORD WINAPI StopEventWatcherThread(PVOID Param)
+{
+    FSP_SERVICE *Service = (FSP_SERVICE *)Param;
+    if (0 != g_StopEventHandle)
+    {
+        WaitForSingleObject(g_StopEventHandle, INFINITE);
+        FspServiceStop(Service);
+    }
+    return 0;
+}
+
 NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
 {
     wchar_t **argp, **arge;
@@ -55,6 +69,10 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
     PWSTR MountPoint = 0;
     PWSTR VolumePrefix = 0;
     PWSTR RootSddl = 0;
+    BOOLEAN EnableRing = FALSE;
+    FSP_RING_CLIENT_CONFIG RingConfig = { 0 };
+    PWSTR RingStatsPath = 0;
+    PWSTR StopEventName = 0;
     HANDLE DebugLogHandle = INVALID_HANDLE_VALUE;
     MEMFS *Memfs = 0;
     NTSTATUS Result;
@@ -63,6 +81,31 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
     {
         if (L'-' != argp[0][0])
             break;
+        if (L'-' == argp[0][1])
+        {
+            if (0 == wcscmp(argp[0], L"--ring"))
+                EnableRing = TRUE;
+            else if (0 == wcscmp(argp[0], L"--ring-depth"))
+            {
+                ULONG Depth = 0;
+                argtol(Depth);
+                RingConfig.SqDepth = Depth;
+                RingConfig.CqDepth = Depth;
+            }
+            else if (0 == wcscmp(argp[0], L"--ring-small-slots"))
+                argtol(RingConfig.SmallSlotCount);
+            else if (0 == wcscmp(argp[0], L"--ring-large-slots"))
+                argtol(RingConfig.LargeSlotCount);
+            else if (0 == wcscmp(argp[0], L"--ring-stats"))
+                argtos(RingStatsPath);
+            else if (0 == wcscmp(argp[0], L"--ring-fi-bad-cqe"))
+                RingConfig.FaultInjectBadCqe = 1;
+            else if (0 == wcscmp(argp[0], L"--stop-event"))
+                argtos(StopEventName);
+            else
+                goto usage;
+            continue;
+        }
         switch (argp[0][1])
         {
         case L'?':
@@ -164,6 +207,16 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
 
     FspFileSystemSetDebugLog(MemfsFileSystem(Memfs), DebugFlags);
 
+    if (EnableRing)
+    {
+        Result = MemfsConfigureRing(Memfs, &RingConfig, RingStatsPath);
+        if (!NT_SUCCESS(Result))
+        {
+            fail(L"cannot configure FSP-Ring on MEMFS");
+            goto exit;
+        }
+    }
+
     if (0 != MountPoint && L'\0' != MountPoint[0])
     {
         Result = FspFileSystemSetMountPoint(MemfsFileSystem(Memfs),
@@ -192,6 +245,12 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
         MountPoint ? L" -m " : L"", MountPoint ? MountPoint : L"");
 
     Service->UserContext = Memfs;
+    if (0 != StopEventName && L'\0' != StopEventName[0])
+    {
+        g_StopEventHandle = CreateEventW(0, TRUE, FALSE, StopEventName);
+        if (0 != g_StopEventHandle)
+            g_StopWatcherThread = CreateThread(0, 0, StopEventWatcherThread, Service, 0, 0);
+    }
     Result = STATUS_SUCCESS;
 
 exit:
@@ -218,7 +277,13 @@ usage:
         "    -F FileSystemName\n"
         "    -S RootSddl         [file rights: FA, etc; NO generic rights: GA, etc.]\n"
         "    -u \\Server\\Share    [UNC prefix (single backslash)]\n"
-        "    -m MountPoint       [X:|* (required if no UNC prefix)]\n";
+        "    -m MountPoint       [X:|* (required if no UNC prefix)]\n"
+        "    --ring              [enable FSP-Ring v1 shared-memory transport]\n"
+        "    --ring-depth N      [SQ/CQ ring depth (power of 2, 16..1024)]\n"
+        "    --ring-small-slots N [64 KiB data slot count (1..256)]\n"
+        "    --ring-large-slots N [1 MiB data slot count (1..32)]\n"
+        "    --ring-stats Path   [write JSON ring counters on clean stop]\n"
+        "    --ring-fi-bad-cqe   [fault-inject 4 invalid/stale/dup CQEs once]\n";
 
     fail(usage, L"" PROGNAME);
 
@@ -231,6 +296,19 @@ NTSTATUS SvcStop(FSP_SERVICE *Service)
 
     MemfsStop(Memfs);
     MemfsDelete(Memfs);
+
+    if (0 != g_StopEventHandle)
+    {
+        SetEvent(g_StopEventHandle);
+        if (0 != g_StopWatcherThread && GetCurrentThreadId() != GetThreadId(g_StopWatcherThread))
+        {
+            WaitForSingleObject(g_StopWatcherThread, 2000);
+            CloseHandle(g_StopWatcherThread);
+            g_StopWatcherThread = 0;
+        }
+        CloseHandle(g_StopEventHandle);
+        g_StopEventHandle = 0;
+    }
 
     return STATUS_SUCCESS;
 }

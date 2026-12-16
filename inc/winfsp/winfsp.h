@@ -42,6 +42,7 @@
 #endif
 
 #include <winfsp/fsctl.h>
+#include <winfsp/fsp_ring.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -2179,6 +2180,29 @@ FSP_API NTSTATUS FspCallNamedPipeSecurelyEx(PWSTR PipeName,
     PSID Sid);
 FSP_API NTSTATUS FspVersion(PUINT32 PVersion);
 FSP_API PWSTR FspSxsIdent(VOID);
+
+/*
+ * FSP-Ring v1 user-mode client API (optional; zero impact on FSP_FILE_SYSTEM ABI)
+ */
+typedef struct _FSP_RING_CLIENT FSP_RING_CLIENT;
+typedef struct _FSP_RING_CLIENT_CONFIG
+{
+    UINT32 SqDepth;
+    UINT32 CqDepth;
+    UINT32 SmallSlotCount;
+    UINT32 LargeSlotCount;
+    UINT32 FaultInjectBadCqe;
+} FSP_RING_CLIENT_CONFIG;
+
+FSP_API NTSTATUS FspRingQueryCaps(HANDLE VolumeHandle, FSP_RING_CAPS *Caps);
+FSP_API NTSTATUS FspRingClientCreate(
+    FSP_FILE_SYSTEM *FileSystem,
+    const FSP_RING_CLIENT_CONFIG *Config,
+    FSP_RING_CLIENT **PClient);
+FSP_API NTSTATUS FspRingClientStart(FSP_RING_CLIENT *Client);
+FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *FinalStats);
+FSP_API VOID FspRingClientDelete(FSP_RING_CLIENT *Client);
+FSP_API NTSTATUS FspRingClientGetStats(FSP_RING_CLIENT *Client, FSP_RING_STATS *Stats);
 
 /*
  * Delay load

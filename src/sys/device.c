@@ -445,6 +445,12 @@ static NTSTATUS FspFsvolDeviceInit(PDEVICE_OBJECT DeviceObject)
     KeInitializeSpinLock(&FsvolDeviceExtension->InfoSpinLock);
     FsvolDeviceExtension->InitDoneInfo = 1;
 
+    /* initialize FSP-Ring v1 state */
+    ExInitializeFastMutex(&FsvolDeviceExtension->RingMutex);
+    FsvolDeviceExtension->RingSession = 0;
+    FsvolDeviceExtension->RingEpochSeq = 0;
+    FsvolDeviceExtension->InitDoneRing = 1;
+
     return STATUS_SUCCESS;
 }
 
@@ -491,6 +497,10 @@ static VOID FspFsvolDeviceFini(PDEVICE_OBJECT DeviceObject)
     /* delete the security meta cache */
     if (FsvolDeviceExtension->InitDoneSec)
         FspMetaCacheDelete(FsvolDeviceExtension->SecurityCache);
+
+    /* detach any lingering FSP-Ring v1 session before deleting Ioq */
+    if (FsvolDeviceExtension->InitDoneRing)
+        FspRingVolumeDetach(DeviceObject, TRUE);
 
     /* delete the Ioq */
     if (FsvolDeviceExtension->InitDoneIoq)

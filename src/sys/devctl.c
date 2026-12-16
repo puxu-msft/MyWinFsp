@@ -150,6 +150,12 @@ static NTSTATUS FspFsctlDeviceControl(
         if (0 != IrpSp->FileObject->FsContext2)
             Result = FspVolumeTransact(FsctlDeviceObject, Irp, IrpSp);
         break;
+    case FSP_IOCTL_RING_QUERY_CAPS:
+    case FSP_IOCTL_RING_ATTACH:
+    case FSP_IOCTL_RING_DOORBELL:
+    case FSP_IOCTL_RING_DETACH:
+        Result = FspRingDeviceControl(FsctlDeviceObject, Irp, IrpSp);
+        break;
     }
 
     return Result;

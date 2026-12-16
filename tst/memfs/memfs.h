@@ -67,6 +67,10 @@ NTSTATUS MemfsCreateFunnel(
     PWSTR RootSddl,
     MEMFS **PMemfs);
 VOID MemfsDelete(MEMFS *Memfs);
+NTSTATUS MemfsConfigureRing(
+    MEMFS *Memfs,
+    const FSP_RING_CLIENT_CONFIG *Config,
+    PWSTR StatsOutputPath);
 NTSTATUS MemfsStart(MEMFS *Memfs);
 VOID MemfsStop(MEMFS *Memfs);
 FSP_FILE_SYSTEM *MemfsFileSystem(MEMFS *Memfs);

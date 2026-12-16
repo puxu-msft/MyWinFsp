@@ -31,6 +31,7 @@
 #include <ntstrsafe.h>
 #include <wdmsec.h>
 #include <winfsp/fsctl.h>
+#include <winfsp/fsp_ring.h>
 #include <winfsp/fsext.h>
 
 #include <shared/ku/config.h>
@@ -267,7 +268,9 @@ VOID FspTraceNtStatus(const char *file, int line, const char *func, NTSTATUS Sta
             {                           \
                 FSP_FSVOL_DEVICE_EXTENSION *fsp_leave_FsvolDeviceExtension =\
                     FspFsvolDeviceExtension(DeviceObject);\
-                if (!FspIoqPostIrpEx(fsp_leave_FsvolDeviceExtension->Ioq, Irp,\
+                if (!FspRingTryPostIrp(fsp_leave_FsvolDeviceExtension, Irp,\
+                    FSP_STATUS_IOQ_POST_BEST_EFFORT == Result, &Result) &&\
+                    !FspIoqPostIrpEx(fsp_leave_FsvolDeviceExtension->Ioq, Irp,\
                     FSP_STATUS_IOQ_POST_BEST_EFFORT == Result, &Result))\
                 {                       \
                     DEBUGLOG("FspIoqPostIrpEx = %s", NtStatusSym(Result));\
@@ -1209,7 +1212,7 @@ typedef struct
     FSP_DEVICE_EXTENSION Base;
     UINT32 InitDoneFsvrt:1, InitDoneIoq:1, InitDoneSec:1, InitDoneDir:1, InitDoneStrm:1, InitDoneEa:1,
         InitDoneCtxTab:1, InitDoneTimer:1, InitDoneInfo:1, InitDoneNotify:1, InitDoneStat:1,
-        InitDoneFsext;
+        InitDoneRing:1, InitDoneFsext:1;
     PDEVICE_OBJECT FsctlDeviceObject;
     PDEVICE_OBJECT FsvrtDeviceObject;
     PDEVICE_OBJECT FsvolDeviceObject;
@@ -1247,8 +1250,30 @@ typedef struct
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY NotifyList;
     FSP_STATISTICS *Statistics;
+    /* FSP-Ring v1 会话状态 */
+    HANDLE VolumeOwnerProcessId;
+    FAST_MUTEX RingMutex;
+    struct _FSP_RING_SESSION * volatile RingSession;
+    UINT32 RingEpochSeq;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;
+
+/* FSP-Ring v1 内核接口 */
+BOOLEAN FspRingTryPostIrp(
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
+    PIRP Irp,
+    BOOLEAN BestEffort,
+    NTSTATUS *PResult);
+NTSTATUS FspRingDeviceControl(
+    PDEVICE_OBJECT FsctlDeviceObject,
+    PIRP Irp,
+    PIO_STACK_LOCATION IrpSp);
+VOID FspRingVolumeStop(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    BOOLEAN CancelIrps);
+VOID FspRingVolumeDetach(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    BOOLEAN CancelIrps);
 typedef struct
 {
     /* read-only after creation (and insertion in the ContextTable) */

@@ -161,7 +161,9 @@ static VOID FspWqWorkRoutine(PVOID Context)
         {
             FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
                 FspFsvolDeviceExtension(DeviceObject);
-            if (!FspIoqPostIrpEx(FsvolDeviceExtension->Ioq, Irp,
+            if (!FspRingTryPostIrp(FsvolDeviceExtension, Irp,
+                FSP_STATUS_IOQ_POST_BEST_EFFORT == Result, &Result) &&
+                !FspIoqPostIrpEx(FsvolDeviceExtension->Ioq, Irp,
                 FSP_STATUS_IOQ_POST_BEST_EFFORT == Result, &Result))
             {
                 DEBUGLOG("FspIoqPostIrpEx = %s", NtStatusSym(Result));
