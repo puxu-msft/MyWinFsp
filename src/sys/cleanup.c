@@ -176,7 +176,7 @@ NTSTATUS FspFsvolCleanupComplete(
             FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
         NotifyAction = FILE_ACTION_REMOVED;
     }
-    else if (FileNode->PosixDelete)
+    else if (FspFileNodePosixDelete(FileNode))
     {
         NotifyFilter = 0;
         NotifyAction = 0;

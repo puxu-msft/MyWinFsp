@@ -1502,7 +1502,7 @@ static NTSTATUS FspFsvolSetDispositionInformation(
 retry:
     FspFileNodeAcquireExclusive(FileNode, Full);
 
-    if (FileNode->PosixDelete)
+    if (FspFileNodePosixDelete(FileNode))
     {
         Result = STATUS_FILE_DELETED;
         goto unlock_exit;
@@ -1785,7 +1785,7 @@ retry:
     FspFsvolDeviceFileRenameAcquireExclusive(FsvolDeviceObject);
     FspFileNodeAcquireExclusive(FileNode, Full);
 
-    if (FileNode->PosixDelete)
+    if (FspFileNodePosixDelete(FileNode))
     {
         Result = STATUS_ACCESS_DENIED;
         goto unlock_exit;

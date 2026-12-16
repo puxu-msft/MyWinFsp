@@ -1436,7 +1436,7 @@ PVOID FspFsvolDeviceLookupContextByName(PDEVICE_OBJECT DeviceObject, PUNICODE_ST
 PVOID FspFsvolDeviceInsertContextByName(PDEVICE_OBJECT DeviceObject, PUNICODE_STRING FileName, PVOID Context,
     FSP_DEVICE_CONTEXT_BY_NAME_TABLE_ELEMENT *ElementStorage, PBOOLEAN PInserted);
 VOID FspFsvolDeviceDeleteContextByName(PDEVICE_OBJECT DeviceObject, PUNICODE_STRING FileName,
-    PBOOLEAN PDeleted);
+    PVOID Context, PBOOLEAN PDeleted);
 VOID FspFsvolDeviceGetVolumeInfo(PDEVICE_OBJECT DeviceObject, FSP_FSCTL_VOLUME_INFO *VolumeInfo);
 BOOLEAN FspFsvolDeviceTryGetVolumeInfo(PDEVICE_OBJECT DeviceObject, FSP_FSCTL_VOLUME_INFO *VolumeInfo);
 VOID FspFsvolDeviceSetVolumeInfo(PDEVICE_OBJECT DeviceObject, const FSP_FSCTL_VOLUME_INFO *VolumeInfo);
@@ -1674,6 +1674,7 @@ typedef struct FSP_FILE_NODE
     /* interlocked access */
     LONG RefCount;
     UINT32 DeletePending;
+    UINT32 PosixDelete;
     /* locked under FSP_FSVOL_DEVICE_EXTENSION::ContextTableMutex */
     LONG ActiveCount;                   /* CREATE w/o CLOSE count */
     LONG OpenCount;                     /* ContextTable ref count */
@@ -1702,7 +1703,6 @@ typedef struct FSP_FILE_NODE
     ULONG EaChangeNumber;
     ULONG EaChangeCount;
     BOOLEAN TruncateOnClose;
-    BOOLEAN PosixDelete;
     FILE_LOCK FileLock;
 #if (NTDDI_VERSION < NTDDI_WIN8)
     OPLOCK Oplock;
@@ -1777,6 +1777,16 @@ static inline
 VOID FspFileNodeSetDeletePending(FSP_FILE_NODE *FileNode, BOOLEAN Delete)
 {
     FspInterlockedStore32((INT32 *)&FileNode->DeletePending, Delete);
+}
+static inline
+BOOLEAN FspFileNodePosixDelete(FSP_FILE_NODE *FileNode)
+{
+    return 0 != FspInterlockedLoad32((INT32 *)&FileNode->PosixDelete);
+}
+static inline
+VOID FspFileNodeSetPosixDelete(FSP_FILE_NODE *FileNode, BOOLEAN Delete)
+{
+    FspInterlockedStore32((INT32 *)&FileNode->PosixDelete, Delete);
 }
 VOID FspFileNodeAcquireSharedF(FSP_FILE_NODE *FileNode, ULONG Flags);
 BOOLEAN FspFileNodeTryAcquireSharedF(FSP_FILE_NODE *FileNode, ULONG Flags, BOOLEAN Wait);

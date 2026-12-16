@@ -818,19 +818,19 @@ VOID FspFileNodeCleanup(FSP_FILE_NODE *FileNode, PFILE_OBJECT FileObject, PULONG
 
     SingleHandle = 1 == FileNode->HandleCount;
 
-    FspFsvolDeviceUnlockContextTable(FsvolDeviceObject);
-
     Delete = FALSE;
-    if (!FileNode->PosixDelete)
+    if (!FspFileNodePosixDelete(FileNode))
     {
         if (FileDesc->PosixDelete)
         {
-            FileNode->PosixDelete = TRUE;
+            FspFileNodeSetPosixDelete(FileNode, TRUE);
             Delete = TRUE;
         }
         else if (SingleHandle)
             Delete = DeletePending;
     }
+
+    FspFsvolDeviceUnlockContextTable(FsvolDeviceObject);
 
     *PCleanupFlags = SingleHandle ? Delete | (SetAllocationSize << 1) : Delete;
 }
@@ -928,10 +928,10 @@ VOID FspFileNodeCleanupComplete(FSP_FILE_NODE *FileNode, PFILE_OBJECT FileObject
 
     IoRemoveShareAccess(FileObject, &FileNode->ShareAccess);
 
-    if (Delete)
+    if (Delete && 0 < FileNode->OpenCount)
     {
         FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &FileNode->FileName,
-            &DeletedFromContextTable);
+            FileNode, &DeletedFromContextTable);
         ASSERT(DeletedFromContextTable);
 
         FileNode->OpenCount = 0;
@@ -962,7 +962,7 @@ VOID FspFileNodeCleanupComplete(FSP_FILE_NODE *FileNode, PFILE_OBJECT FileObject
                 DescendantFileNode = DescendantFileNodes[DescendantFileNodeIndex];
 
                 FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &DescendantFileNode->FileName,
-                    &StreamDeletedFromContextTable);
+                    DescendantFileNode, &StreamDeletedFromContextTable);
                 if (StreamDeletedFromContextTable)
                 {
                     DescendantFileNode->OpenCount = 0;
@@ -1085,7 +1085,7 @@ VOID FspFileNodeClose(FSP_FILE_NODE *FileNode,
     if (0 < FileNode->OpenCount && 0 == --FileNode->OpenCount)
     {
         FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &FileNode->FileName,
-            &DeletedFromContextTable);
+            FileNode, &DeletedFromContextTable);
         ASSERT(DeletedFromContextTable);
     }
 
@@ -1619,7 +1619,8 @@ VOID FspFileNodeRename(FSP_FILE_NODE *FileNode, PUNICODE_STRING NewFileName)
         if (AcquireForeign)
             FspFileNodeAcquireExclusiveForeign(DescendantFileNode);
 
-        FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &DescendantFileNode->FileName, &Deleted);
+        FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &DescendantFileNode->FileName,
+            DescendantFileNode, &Deleted);
         ASSERT(Deleted);
 
         ExternalFileName = DescendantFileNode->ExternalFileName;
@@ -1659,8 +1660,42 @@ VOID FspFileNodeRename(FSP_FILE_NODE *FileNode, PUNICODE_STRING NewFileName)
             ASSERT(0 != InsertedFileNode->OpenCount);
 
             InsertedFileNode->OpenCount = 0;
-            FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &InsertedFileNode->FileName, &Deleted);
+            FspFileNodeSetDeletePending(InsertedFileNode, TRUE);
+            FspFileNodeSetPosixDelete(InsertedFileNode, TRUE);
+            FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &InsertedFileNode->FileName,
+                InsertedFileNode, &Deleted);
             ASSERT(Deleted);
+
+            if (FspFsvolDeviceExtension(FsvolDeviceObject)->VolumeParams.NamedStreams &&
+                0 == InsertedFileNode->MainFileNode)
+            {
+                FSP_DEVICE_CONTEXT_BY_NAME_TABLE_RESTART_KEY StreamRestartKey;
+                FSP_FILE_NODE *StreamFileNode;
+                BOOLEAN StreamDeleted;
+                USHORT InsertedFileNameLength = InsertedFileNode->FileName.Length;
+
+                memset(&StreamRestartKey, 0, sizeof StreamRestartKey);
+                for (;;)
+                {
+                    StreamFileNode = FspFsvolDeviceEnumerateContextByName(FsvolDeviceObject,
+                        &InsertedFileNode->FileName, FALSE, &StreamRestartKey);
+                    if (0 == StreamFileNode)
+                        break;
+                    if (StreamFileNode->FileName.Length > InsertedFileNameLength &&
+                        L'\\' == StreamFileNode->FileName.Buffer[InsertedFileNameLength / sizeof(WCHAR)])
+                        break;
+                    if (InsertedFileNode != StreamFileNode->MainFileNode)
+                        continue;
+
+                    StreamFileNode->OpenCount = 0;
+                    FspFileNodeSetDeletePending(StreamFileNode, TRUE);
+                    FspFileNodeSetPosixDelete(StreamFileNode, TRUE);
+                    FspFsvolDeviceDeleteContextByName(FsvolDeviceObject, &StreamFileNode->FileName,
+                        StreamFileNode, &StreamDeleted);
+                    if (StreamDeleted)
+                        FspFileNodeDereference(StreamFileNode);
+                }
+            }
 
             FspFileNodeDereference(InsertedFileNode);
 

@@ -2222,6 +2222,156 @@ static void rename_ex_dotest(ULONG Flags, PWSTR VolPrefix, PWSTR Prefix, ULONG F
         ASSERT(STATUS_ACCESS_DENIED == IoStatus.Status);
 
         CloseHandle(Handle0);
+
+        /* POSIX Rename Replacing Handle Opened With FILE_FLAG_DELETE_ON_CLOSE (Sequence B) */
+        {
+            const char SrcData[] = "from-src-b";
+            const char DstData[] = "from-dst-b";
+            char ReadBuf[32];
+            DWORD BytesTransferred;
+
+            Handle0 = CreateFileW(File0Path,
+                GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle0);
+            Success = WriteFile(Handle0, SrcData, sizeof SrcData - 1, &BytesTransferred, 0);
+            ASSERT(Success && sizeof SrcData - 1 == BytesTransferred);
+            CloseHandle(Handle0);
+
+            Handle1 = CreateFileW(File2Path,
+                GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle1);
+            Success = WriteFile(Handle1, DstData, sizeof DstData - 1, &BytesTransferred, 0);
+            ASSERT(Success && sizeof DstData - 1 == BytesTransferred);
+            CloseHandle(Handle1);
+
+            Handle1 = CreateFileW(File2Path,
+                DELETE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle1);
+
+            Handle0 = CreateFileW(File0Path,
+                DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle0);
+
+            memset(&RenameInfo.I, 0, sizeof RenameInfo.I);
+            RenameInfo.I.Flags = 3/*FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS*/;
+            RenameInfo.I.FileNameLength = (ULONG)(wcslen(L"file2") * sizeof(WCHAR));
+            memcpy(RenameInfo.I.FileName, L"file2", RenameInfo.I.FileNameLength);
+            IoStatus.Status = NtSetInformationFile(
+                Handle0, &IoStatus,
+                &RenameInfo.I, FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + RenameInfo.I.FileNameLength,
+                65/*FileRenameInformationEx*/);
+            ASSERT(0 == IoStatus.Status);
+
+            CloseHandle(Handle0);
+            CloseHandle(Handle1);
+
+            ASSERT(INVALID_FILE_ATTRIBUTES == GetFileAttributesW(File0Path));
+
+            Handle2 = CreateFileW(File2Path,
+                GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle2);
+            memset(ReadBuf, 0, sizeof ReadBuf);
+            Success = ReadFile(Handle2, ReadBuf, sizeof ReadBuf, &BytesTransferred, 0);
+            ASSERT(Success && sizeof SrcData - 1 == BytesTransferred);
+            ASSERT(0 == memcmp(ReadBuf, SrcData, sizeof SrcData - 1));
+            CloseHandle(Handle2);
+
+            /* Exercise ContextList insertion immediately after closing unlinked handle */
+            Handle0 = CreateFileW(File0Path,
+                GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle0);
+            CloseHandle(Handle0);
+
+            Success = DeleteFileW(File0Path);
+            ASSERT(Success);
+            Success = DeleteFileW(File2Path);
+            ASSERT(Success);
+        }
+
+        /* POSIX Rename Replacing Open Handle Followed By SetDisposition (Sequence A) */
+        {
+            const char SrcData[] = "from-src-a";
+            const char DstData[] = "from-dst-a";
+            char ReadBuf[32];
+            DWORD BytesTransferred;
+            BOOLEAN DeleteFlag = TRUE;
+
+            Handle0 = CreateFileW(File0Path,
+                GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle0);
+            Success = WriteFile(Handle0, SrcData, sizeof SrcData - 1, &BytesTransferred, 0);
+            ASSERT(Success && sizeof SrcData - 1 == BytesTransferred);
+            CloseHandle(Handle0);
+
+            Handle1 = CreateFileW(File2Path,
+                GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle1);
+            Success = WriteFile(Handle1, DstData, sizeof DstData - 1, &BytesTransferred, 0);
+            ASSERT(Success && sizeof DstData - 1 == BytesTransferred);
+            CloseHandle(Handle1);
+
+            Handle1 = CreateFileW(File2Path,
+                DELETE | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle1);
+
+            Handle0 = CreateFileW(File0Path,
+                DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle0);
+
+            memset(&RenameInfo.I, 0, sizeof RenameInfo.I);
+            RenameInfo.I.Flags = 3/*FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS*/;
+            RenameInfo.I.FileNameLength = (ULONG)(wcslen(L"file2") * sizeof(WCHAR));
+            memcpy(RenameInfo.I.FileName, L"file2", RenameInfo.I.FileNameLength);
+            IoStatus.Status = NtSetInformationFile(
+                Handle0, &IoStatus,
+                &RenameInfo.I, FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) + RenameInfo.I.FileNameLength,
+                65/*FileRenameInformationEx*/);
+            ASSERT(0 == IoStatus.Status);
+            CloseHandle(Handle0);
+
+            IoStatus.Status = NtSetInformationFile(
+                Handle1, &IoStatus,
+                &DeleteFlag, sizeof DeleteFlag,
+                13/*FileDispositionInformation*/);
+            ASSERT(0xC0000123/*STATUS_FILE_DELETED*/ == (ULONG)IoStatus.Status ||
+                STATUS_ACCESS_DENIED == IoStatus.Status);
+
+            memset(&DispositionInfo, 0, sizeof DispositionInfo);
+            DispositionInfo.Flags = 3; /* DELETE | POSIX_SEMANTICS */
+            IoStatus.Status = NtSetInformationFile(
+                Handle1, &IoStatus,
+                &DispositionInfo, sizeof DispositionInfo,
+                64/*FileDispositionInformationEx*/);
+            ASSERT(0xC0000123/*STATUS_FILE_DELETED*/ == (ULONG)IoStatus.Status ||
+                STATUS_ACCESS_DENIED == IoStatus.Status);
+
+            CloseHandle(Handle1);
+
+            ASSERT(INVALID_FILE_ATTRIBUTES == GetFileAttributesW(File0Path));
+
+            Handle2 = CreateFileW(File2Path,
+                GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+            ASSERT(INVALID_HANDLE_VALUE != Handle2);
+            memset(ReadBuf, 0, sizeof ReadBuf);
+            Success = ReadFile(Handle2, ReadBuf, sizeof ReadBuf, &BytesTransferred, 0);
+            ASSERT(Success && sizeof SrcData - 1 == BytesTransferred);
+            ASSERT(0 == memcmp(ReadBuf, SrcData, sizeof SrcData - 1));
+            CloseHandle(Handle2);
+
+            Success = DeleteFileW(File2Path);
+            ASSERT(Success);
+        }
     }
 
     memfs_stop(memfs);
