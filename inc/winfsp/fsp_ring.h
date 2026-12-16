@@ -48,6 +48,7 @@ extern "C" {
 #define FSP_RING_CAP_FASTIO_INLINE      0x00000020U
 #define FSP_RING_CAP_PULL_SHARED_SQ     0x00000040U
 #define FSP_RING_CAP_LIFO_WAKEUP        0x00000080U
+#define FSP_RING_CAP_CONCURRENT_NONCACHED_WRITE 0x00000100U
 
 /* 队列与槽位规格常量 */
 #define FSP_RING_CACHELINE_SIZE         64U
@@ -103,6 +104,7 @@ extern "C" {
 #define FSP_RING_SQE_FLAG_PAGING_IO     0x00000001U
 #define FSP_RING_SQE_FLAG_WRITE_EOF     0x00000002U
 #define FSP_RING_SQE_FLAG_CONSTRAINED   0x00000004U
+#define FSP_RING_SQE_FLAG_CONCURRENT_WRITE 0x00000008U /* 本写请求已由内核持共享 FileNode 锁放行（严格覆盖写、不改文件大小） */
 
 /* CQE 标志位 */
 #define FSP_RING_CQE_FLAG_NONE          0x00000000U
@@ -439,7 +441,7 @@ typedef struct _FSP_RING_DOORBELL_IN
 {
     UINT32 Flags;
     UINT32 QueueId;             /* 目标队列 ID (0..QueueCount-1)，或配合 ALL_QUEUES 传 FSP_RING_QUEUE_ALL */
-    UINT32 TimeoutMs;           /* WAIT_SQ 等待超时毫秒（0 = 默认 1000 ms，上限 1000 ms） */
+    UINT32 TimeoutMs;           /* WAIT_SQ 等待超时毫秒（0 = 默认 10000 ms，上限 60000 ms；StopWaitEvent 仍实时立即唤醒） */
     UINT32 Reserved0;
 } FSP_RING_DOORBELL_IN;
 

@@ -13,6 +13,8 @@
 #include <winfsp/winfsp.h>
 #pragma warning(pop)
 
+static_assert(sizeof(FSP_FSCTL_VOLUME_PARAMS_V0) == 456, "VOLUME_PARAMS_V0 size != 456");
+static_assert(sizeof(FSP_FSCTL_VOLUME_PARAMS) == 504, "VOLUME_PARAMS size != 504");
 static_assert(FSP_RING_PROTOCOL_VERSION == 0x00010003U, "Version mismatch");
 static_assert(FSP_RING_MAGIC == 0x52505346U, "Magic mismatch");
 static_assert(FSP_RING_MAX_QUEUES == 16U, "MaxQueues != 16");

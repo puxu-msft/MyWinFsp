@@ -23,99 +23,139 @@
 
 #define SafeGetCurrentProcessId()       (PsGetProcessId(PsGetCurrentProcess()))
 
-#define FspProcessBufferCountMax        (2 >= FspProcessorCount ? 2 : (8 <= FspProcessorCount ? 8 : FspProcessorCount))
+#define FspProcessBufferCountMax        \
+    (4 >= FspProcessorCount ? 16L : (16 <= FspProcessorCount ? 64L : (LONG)(FspProcessorCount * 4U)))
 #define ProcessBufferBucketCount        61  /* are you going to have that many file systems? */
 
 typedef struct _FSP_PROCESS_BUFFER_ITEM
 {
+    DECLSPEC_ALIGN(16) SLIST_HEADER FreeList;
+    KSPIN_LOCK SListLock;
+    PVOID RawSelf;
     struct _FSP_PROCESS_BUFFER_ITEM *DictNext;
-    struct _FSP_PROCESS_BUFFER_LIST_ENTRY *BufferList;
-    ULONG BufferCount;
     HANDLE ProcessId;
+    volatile LONG RefCount;
+    volatile LONG Collected;
+    volatile LONG BufferCount;
 } FSP_PROCESS_BUFFER_ITEM;
 
 typedef struct _FSP_PROCESS_BUFFER_LIST_ENTRY
 {
-    struct _FSP_PROCESS_BUFFER_LIST_ENTRY *Next;
+    DECLSPEC_ALIGN(16) SLIST_ENTRY SListEntry;
+    PVOID RawSelf;
+    FSP_PROCESS_BUFFER_ITEM *Item;
     PVOID Buffer;
 } FSP_PROCESS_BUFFER_LIST_ENTRY;
 
-static KSPIN_LOCK ProcessBufferLock;
-static FSP_PROCESS_BUFFER_ITEM *ProcessBufferBuckets[ProcessBufferBucketCount];
+typedef struct _FSP_PROCESS_BUFFER_BUCKET
+{
+    KSPIN_LOCK Lock;
+    FSP_PROCESS_BUFFER_ITEM *Head;
+} FSP_PROCESS_BUFFER_BUCKET;
+
+static FSP_PROCESS_BUFFER_BUCKET ProcessBufferBuckets[ProcessBufferBucketCount];
 
 static VOID FspProcessBufferNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create);
 
-static inline FSP_PROCESS_BUFFER_ITEM *FspProcessBufferLookupItemAtDpcLevel(HANDLE ProcessId)
+static inline FSP_PROCESS_BUFFER_ITEM *FspProcessBufferAllocItem(HANDLE ProcessId)
 {
-    FSP_PROCESS_BUFFER_ITEM *Item = 0;
-    ULONG HashIndex = FspHashMixPointer(ProcessId) % ProcessBufferBucketCount;
-    for (FSP_PROCESS_BUFFER_ITEM *ItemX = ProcessBufferBuckets[HashIndex]; ItemX; ItemX = ItemX->DictNext)
-        if (ItemX->ProcessId == ProcessId)
-        {
-            Item = ItemX;
-            break;
-        }
+    PVOID Raw = FspAllocNonPaged(sizeof(FSP_PROCESS_BUFFER_ITEM) + 16);
+    if (0 == Raw)
+        return 0;
+
+    FSP_PROCESS_BUFFER_ITEM *Item =
+        (FSP_PROCESS_BUFFER_ITEM *)(((UINT_PTR)Raw + 15) & ~(UINT_PTR)15);
+    RtlZeroMemory(Item, sizeof(*Item));
+    ExInitializeSListHead(&Item->FreeList);
+    KeInitializeSpinLock(&Item->SListLock);
+    Item->RawSelf = Raw;
+    Item->ProcessId = ProcessId;
+    Item->RefCount = 2; /* 1 for hash bucket, 1 for creating caller */
     return Item;
 }
 
-static inline VOID FspProcessBufferAddItemAtDpcLevel(FSP_PROCESS_BUFFER_ITEM *Item)
+static inline FSP_PROCESS_BUFFER_LIST_ENTRY *FspProcessBufferAllocEntry(
+    FSP_PROCESS_BUFFER_ITEM *Item)
 {
-    ULONG HashIndex = FspHashMixPointer(Item->ProcessId) % ProcessBufferBucketCount;
-#if DBG
-    for (FSP_PROCESS_BUFFER_ITEM *ItemX = ProcessBufferBuckets[HashIndex]; ItemX; ItemX = ItemX->DictNext)
-        ASSERT(ItemX->ProcessId != Item->ProcessId);
-#endif
-    Item->DictNext = ProcessBufferBuckets[HashIndex];
-    ProcessBufferBuckets[HashIndex] = Item;
+    PVOID Raw = FspAllocNonPaged(sizeof(FSP_PROCESS_BUFFER_LIST_ENTRY) + 16);
+    if (0 == Raw)
+        return 0;
+
+    FSP_PROCESS_BUFFER_LIST_ENTRY *Entry =
+        (FSP_PROCESS_BUFFER_LIST_ENTRY *)(((UINT_PTR)Raw + 15) & ~(UINT_PTR)15);
+    RtlZeroMemory(Entry, sizeof(*Entry));
+    Entry->RawSelf = Raw;
+    Entry->Item = Item;
+    return Entry;
 }
 
-static inline FSP_PROCESS_BUFFER_ITEM *FspProcessBufferRemoveItemAtDpcLevel(HANDLE ProcessId)
+static inline VOID FspProcessBufferItemDereference(FSP_PROCESS_BUFFER_ITEM *Item)
 {
-    FSP_PROCESS_BUFFER_ITEM *Item = 0;
-    ULONG HashIndex = FspHashMixPointer(ProcessId) % ProcessBufferBucketCount;
-    for (FSP_PROCESS_BUFFER_ITEM **P = &ProcessBufferBuckets[HashIndex]; *P; P = &(*P)->DictNext)
+    if (0 == InterlockedDecrement(&Item->RefCount))
+    {
+        PSLIST_ENTRY Head = ExInterlockedFlushSList(&Item->FreeList);
+        while (0 != Head)
+        {
+            FSP_PROCESS_BUFFER_LIST_ENTRY *Entry =
+                CONTAINING_RECORD(Head, FSP_PROCESS_BUFFER_LIST_ENTRY, SListEntry);
+            Head = Head->Next;
+            FspFree(Entry->RawSelf);
+        }
+        FspFree(Item->RawSelf);
+    }
+}
+
+static inline FSP_PROCESS_BUFFER_ITEM *FspProcessBufferLookupItemLocked(
+    FSP_PROCESS_BUFFER_BUCKET *Bucket, HANDLE ProcessId)
+{
+    for (FSP_PROCESS_BUFFER_ITEM *ItemX = Bucket->Head; ItemX; ItemX = ItemX->DictNext)
+        if (ItemX->ProcessId == ProcessId)
+            return ItemX;
+    return 0;
+}
+
+static inline FSP_PROCESS_BUFFER_ITEM *FspProcessBufferRemoveItemLocked(
+    FSP_PROCESS_BUFFER_BUCKET *Bucket, HANDLE ProcessId)
+{
+    for (FSP_PROCESS_BUFFER_ITEM **P = &Bucket->Head; *P; P = &(*P)->DictNext)
         if ((*P)->ProcessId == ProcessId)
         {
-            Item = *P;
-            *P = (*P)->DictNext;
-            break;
+            FSP_PROCESS_BUFFER_ITEM *Item = *P;
+            *P = Item->DictNext;
+            Item->DictNext = 0;
+            return Item;
         }
-    return Item;
+    return 0;
 }
 
-static inline VOID FspProcessBufferReuseEntry(HANDLE ProcessId,
-    FSP_PROCESS_BUFFER_LIST_ENTRY *BufferEntry)
+static inline VOID FspProcessBufferReuseEntry(FSP_PROCESS_BUFFER_LIST_ENTRY *BufferEntry)
 {
-    KIRQL Irql;
-    FSP_PROCESS_BUFFER_ITEM *Item;
+    FSP_PROCESS_BUFFER_ITEM *Item = BufferEntry->Item;
 
-    KeAcquireSpinLock(&ProcessBufferLock, &Irql);
-
-    Item = FspProcessBufferLookupItemAtDpcLevel(ProcessId);
-
-    if (0 != Item)
+    if (0 == ReadAcquire(&Item->Collected))
     {
-        BufferEntry->Next = Item->BufferList;
-        Item->BufferList = BufferEntry;
+        ExInterlockedPushEntrySList(&Item->FreeList, &BufferEntry->SListEntry, &Item->SListLock);
+        FspProcessBufferItemDereference(Item);
     }
-
-    KeReleaseSpinLock(&ProcessBufferLock, Irql);
-
-    if (0 == Item)
+    else
     {
         if (0 != BufferEntry->Buffer)
         {
             SIZE_T BufferSize = 0;
             ZwFreeVirtualMemory(ZwCurrentProcess(), &BufferEntry->Buffer, &BufferSize, MEM_RELEASE);
         }
-
-        FspFree(BufferEntry);
+        FspFree(BufferEntry->RawSelf);
+        FspProcessBufferItemDereference(Item);
     }
 }
 
 NTSTATUS FspProcessBufferInitialize(VOID)
 {
-    KeInitializeSpinLock(&ProcessBufferLock);
+    for (ULONG HashIndex = 0; ProcessBufferBucketCount > HashIndex; HashIndex++)
+    {
+        KeInitializeSpinLock(&ProcessBufferBuckets[HashIndex].Lock);
+        ProcessBufferBuckets[HashIndex].Head = 0;
+    }
 
     return PsSetCreateProcessNotifyRoutine(FspProcessBufferNotifyRoutine, FALSE);
 }
@@ -130,19 +170,55 @@ VOID FspProcessBufferFinalize(VOID)
      */
     for (ULONG HashIndex = 0; ProcessBufferBucketCount > HashIndex; HashIndex++)
     {
-        for (FSP_PROCESS_BUFFER_ITEM *Item = ProcessBufferBuckets[HashIndex], *DictNext; Item; Item = DictNext)
+        FSP_PROCESS_BUFFER_BUCKET *Bucket = &ProcessBufferBuckets[HashIndex];
+        KIRQL Irql;
+        FSP_PROCESS_BUFFER_ITEM *Head;
+
+        KeAcquireSpinLock(&Bucket->Lock, &Irql);
+        Head = Bucket->Head;
+        Bucket->Head = 0;
+        for (FSP_PROCESS_BUFFER_ITEM *Item = Head; Item; Item = Item->DictNext)
+            WriteRelease(&Item->Collected, 1);
+        KeReleaseSpinLock(&Bucket->Lock, Irql);
+
+        for (FSP_PROCESS_BUFFER_ITEM *Item = Head, *DictNext; Item; Item = DictNext)
         {
-            for (FSP_PROCESS_BUFFER_LIST_ENTRY *P = Item->BufferList, *Next; P; P = Next)
+            DictNext = Item->DictNext;
+
+            /* 若所属进程在驱动卸载时仍存活，附着至其地址空间主动释放缓存的虚拟内存，避免 VA 残留 */
+            PEPROCESS Process = 0;
+            if (NT_SUCCESS(PsLookupProcessByProcessId(Item->ProcessId, &Process)))
             {
-                Next = P->Next;
-                FspFree(P);
+                if (STATUS_PENDING == PsGetProcessExitStatus(Process))
+                {
+                    PSLIST_ENTRY Flushed = ExInterlockedFlushSList(&Item->FreeList);
+                    if (0 != Flushed)
+                    {
+                        KAPC_STATE ApcState;
+                        BOOLEAN Attach = (Process != PsGetCurrentProcess());
+                        if (Attach)
+                            KeStackAttachProcess(Process, &ApcState);
+                        while (0 != Flushed)
+                        {
+                            FSP_PROCESS_BUFFER_LIST_ENTRY *Entry =
+                                CONTAINING_RECORD(Flushed, FSP_PROCESS_BUFFER_LIST_ENTRY, SListEntry);
+                            Flushed = Flushed->Next;
+                            if (0 != Entry->Buffer)
+                            {
+                                SIZE_T BufferSize = 0;
+                                ZwFreeVirtualMemory(ZwCurrentProcess(), &Entry->Buffer, &BufferSize, MEM_RELEASE);
+                            }
+                            FspFree(Entry->RawSelf);
+                        }
+                        if (Attach)
+                            KeUnstackDetachProcess(&ApcState);
+                    }
+                }
+                ObDereferenceObject(Process);
             }
 
-            DictNext = Item->DictNext;
-            FspFree(Item);
+            FspProcessBufferItemDereference(Item);
         }
-
-        ProcessBufferBuckets[HashIndex] = 0;
     }
 }
 
@@ -154,26 +230,21 @@ static VOID FspProcessBufferNotifyRoutine(HANDLE ParentId, HANDLE ProcessId, BOO
 
 VOID FspProcessBufferCollect(HANDLE ProcessId)
 {
+    ULONG HashIndex = FspHashMixPointer(ProcessId) % ProcessBufferBucketCount;
+    FSP_PROCESS_BUFFER_BUCKET *Bucket = &ProcessBufferBuckets[HashIndex];
     KIRQL Irql;
     FSP_PROCESS_BUFFER_ITEM *Item = 0;
 
-    KeAcquireSpinLock(&ProcessBufferLock, &Irql);
-
-    Item = FspProcessBufferRemoveItemAtDpcLevel(ProcessId);
-
-    KeReleaseSpinLock(&ProcessBufferLock, Irql);
+    KeAcquireSpinLock(&Bucket->Lock, &Irql);
+    Item = FspProcessBufferRemoveItemLocked(Bucket, ProcessId);
+    if (0 != Item)
+        WriteRelease(&Item->Collected, 1);
+    KeReleaseSpinLock(&Bucket->Lock, Irql);
 
     if (0 != Item)
     {
         DEBUGLOG("pid=%ld", (ULONG)(UINT_PTR)ProcessId);
-
-        for (FSP_PROCESS_BUFFER_LIST_ENTRY *P = Item->BufferList, *Next; P; P = Next)
-        {
-            Next = P->Next;
-            FspFree(P);
-        }
-
-        FspFree(Item);
+        FspProcessBufferItemDereference(Item);
     }
 }
 
@@ -182,75 +253,84 @@ NTSTATUS FspProcessBufferAcquire(SIZE_T BufferSize, PVOID *PBufferCookie, PVOID 
     if (FspProcessBufferSizeMax >= BufferSize)
     {
         HANDLE ProcessId = SafeGetCurrentProcessId();
+        ULONG HashIndex = FspHashMixPointer(ProcessId) % ProcessBufferBucketCount;
+        FSP_PROCESS_BUFFER_BUCKET *Bucket = &ProcessBufferBuckets[HashIndex];
         KIRQL Irql;
-        FSP_PROCESS_BUFFER_ITEM *Item, *NewItem;
+        FSP_PROCESS_BUFFER_ITEM *Item = 0;
         FSP_PROCESS_BUFFER_LIST_ENTRY *BufferEntry = 0;
-        BOOLEAN AllocNoReuse;
         NTSTATUS Result;
 
-        KeAcquireSpinLock(&ProcessBufferLock, &Irql);
-
-        Item = FspProcessBufferLookupItemAtDpcLevel(ProcessId);
-
+        KeAcquireSpinLock(&Bucket->Lock, &Irql);
+        Item = FspProcessBufferLookupItemLocked(Bucket, ProcessId);
         if (0 != Item)
+            InterlockedIncrement(&Item->RefCount);
+        KeReleaseSpinLock(&Bucket->Lock, Irql);
+
+        if (0 == Item)
         {
-            BufferEntry = Item->BufferList;
-            if (0 != BufferEntry)
-                Item->BufferList = BufferEntry->Next;
-        }
-
-        AllocNoReuse = 0 == BufferEntry &&
-            (0 != Item && FspProcessBufferCountMax <= Item->BufferCount);
-
-        KeReleaseSpinLock(&ProcessBufferLock, Irql);
-
-        if (AllocNoReuse)
-            goto alloc_no_reuse;
-
-        if (0 == BufferEntry)
-        {
-            *PBufferCookie = 0;
-            *PBuffer = 0;
-
-            BufferEntry = FspAllocNonPaged(sizeof *BufferEntry);
-            if (0 == BufferEntry)
-                return STATUS_INSUFFICIENT_RESOURCES;
-            RtlZeroMemory(BufferEntry, sizeof *BufferEntry);
-
-            NewItem = FspAllocNonPaged(sizeof *NewItem);
+            FSP_PROCESS_BUFFER_ITEM *NewItem = FspProcessBufferAllocItem(ProcessId);
             if (0 == NewItem)
             {
-                FspFree(BufferEntry);
+                *PBufferCookie = 0;
+                *PBuffer = 0;
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            RtlZeroMemory(NewItem, sizeof *NewItem);
 
-            KeAcquireSpinLock(&ProcessBufferLock, &Irql);
-
-            Item = FspProcessBufferLookupItemAtDpcLevel(ProcessId);
-
+            KeAcquireSpinLock(&Bucket->Lock, &Irql);
+            Item = FspProcessBufferLookupItemLocked(Bucket, ProcessId);
             if (0 == Item)
             {
+                NewItem->DictNext = Bucket->Head;
+                Bucket->Head = NewItem;
                 Item = NewItem;
                 NewItem = 0;
-                Item->BufferCount = 1;
-                Item->ProcessId = ProcessId;
-                FspProcessBufferAddItemAtDpcLevel(Item);
             }
-            else if (FspProcessBufferCountMax > Item->BufferCount)
-                Item->BufferCount++;
             else
-                AllocNoReuse = TRUE;
-
-            KeReleaseSpinLock(&ProcessBufferLock, Irql);
+            {
+                InterlockedIncrement(&Item->RefCount);
+            }
+            KeReleaseSpinLock(&Bucket->Lock, Irql);
 
             if (0 != NewItem)
-                FspFree(NewItem);
+                FspFree(NewItem->RawSelf);
+        }
 
-            if (AllocNoReuse)
+        /* 无锁弹出已缓存槽位（Item RefCount 已持有，归还时释放） */
+        PSLIST_ENTRY Popped = ExInterlockedPopEntrySList(&Item->FreeList, &Item->SListLock);
+        if (0 != Popped)
+        {
+            BufferEntry = CONTAINING_RECORD(Popped, FSP_PROCESS_BUFFER_LIST_ENTRY, SListEntry);
+        }
+        else
+        {
+            LONG Cap = FspProcessBufferCountMax;
+            BOOLEAN Reserved = FALSE;
+            for (;;)
             {
-                FspFree(BufferEntry);
+                LONG Cur = ReadAcquire(&Item->BufferCount);
+                if (Cur >= Cap)
+                    break;
+                if (InterlockedCompareExchange(&Item->BufferCount, Cur + 1, Cur) == Cur)
+                {
+                    Reserved = TRUE;
+                    break;
+                }
+            }
+
+            if (!Reserved)
+            {
+                FspProcessBufferItemDereference(Item);
                 goto alloc_no_reuse;
+            }
+
+            BufferEntry = FspProcessBufferAllocEntry(Item);
+            if (0 == BufferEntry)
+            {
+                InterlockedDecrement(&Item->BufferCount);
+                FspProcessBufferItemDereference(Item);
+                *PBufferCookie = 0;
+                *PBuffer = 0;
+                return STATUS_INSUFFICIENT_RESOURCES;
             }
         }
 
@@ -262,8 +342,10 @@ NTSTATUS FspProcessBufferAcquire(SIZE_T BufferSize, PVOID *PBufferCookie, PVOID 
             if (!NT_SUCCESS(Result))
             {
                 /* failed to allocate actual buffer; reuse BufferEntry */
-                FspProcessBufferReuseEntry(ProcessId, BufferEntry);
+                FspProcessBufferReuseEntry(BufferEntry);
 
+                *PBufferCookie = 0;
+                *PBuffer = 0;
                 return Result;
             }
         }
@@ -287,12 +369,11 @@ VOID FspProcessBufferRelease(PVOID BufferCookie, PVOID Buffer)
 {
     if (0 != BufferCookie)
     {
-        HANDLE ProcessId = SafeGetCurrentProcessId();
         FSP_PROCESS_BUFFER_LIST_ENTRY *BufferEntry = BufferCookie;
 
         ASSERT(Buffer == BufferEntry->Buffer);
 
-        FspProcessBufferReuseEntry(ProcessId, BufferEntry);
+        FspProcessBufferReuseEntry(BufferEntry);
     }
     else
     {

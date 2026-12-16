@@ -95,6 +95,7 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     /* 本工作线程内核私有自动复位唤醒事件（由 PendingLock 下 LIFO IdleStack 精确唤醒） */
     KEVENT WakeEvent;
     volatile LONG WaitSqActive;
+    volatile LONG SlotReturnEpoch;
     BOOLEAN Initialized;
 
     /* 本工作线程独立热路径可观测计数器（避免跨工作线程 Cache Line False Sharing） */
@@ -713,6 +714,8 @@ static VOID FspRingReleaseEntryAndSlot(
     Queue->FreeInflightStack[Queue->FreeInflightTop++] = SlotIndex;
 
     KeReleaseSpinLock(&Queue->PoolLock, Irql);
+
+    InterlockedIncrement(&Queue->SlotReturnEpoch);
 }
 
 /* ==================== Pull 批量拉取与本地 SQ 构造 (v1.3) ==================== */
@@ -950,6 +953,8 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
                 LocalSqe->Flags |= FSP_RING_SQE_FLAG_WRITE_EOF;
             if (Request->Req.Write.ConstrainedIo)
                 LocalSqe->Flags |= FSP_RING_SQE_FLAG_CONSTRAINED;
+            if (0 != ((UINT_PTR)FspIopRequestContext(Request, 0) & FSP_WRITE_CONTEXT_SHARED_FLAG))
+                LocalSqe->Flags |= FSP_RING_SQE_FLAG_CONCURRENT_WRITE;
             WriteCnt++;
         }
         else
@@ -1272,20 +1277,30 @@ static VOID FspRingCompleteWriteIrp(
 
     if (0 == FspIrpTopFlags(Irp))
     {
-        UINT64 OriginalFileSize = FileNode->Header.FileSize.QuadPart;
+        BOOLEAN SharedLock = 0 !=
+            ((UINT_PTR)FspIopRequestContext(Request, 0) & FSP_WRITE_CONTEXT_SHARED_FLAG);
 
-        FspFileNodeSetFileInfo(FileNode, FileObject, &LocalCqe->Op.Write.FileInfo, TRUE);
+        if (SharedLock)
+        {
+            FspFileNodeUpdateSharedWriteFileInfo(FileNode, &LocalCqe->Op.Write.FileInfo);
+        }
+        else
+        {
+            UINT64 OriginalFileSize = FileNode->Header.FileSize.QuadPart;
 
-        if (OriginalFileSize != LocalCqe->Op.Write.FileInfo.FileSize)
-            FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED, FALSE);
+            FspFileNodeSetFileInfo(FileNode, FileObject, &LocalCqe->Op.Write.FileInfo, TRUE);
+
+            if (OriginalFileSize != LocalCqe->Op.Write.FileInfo.FileSize)
+                FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED, FALSE);
+        }
 
         if (SynchronousIo && !PagingIo)
             FileObject->CurrentByteOffset.QuadPart = WriteToEndOfFile ?
                 LocalCqe->Op.Write.FileInfo.FileSize :
                 WriteOffset.QuadPart + Bytes;
 
-        if (!PagingIo)
-            SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
+        if (!PagingIo && !FlagOn(FileObject->Flags, FO_FILE_MODIFIED))
+            InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
 
         FspIopResetRequest(Request, 0);
     }
@@ -1408,7 +1423,6 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
         for (UINT32 i = 0; i < BatchCount; i++)
         {
             const FSP_RING_CQE *LocalCqe = &LocalBatch[i];
-            TotalProcessed++;
 
             if (!FspRingValidateCqeLayout(LocalCqe))
             {
@@ -1457,13 +1471,18 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                             continue;
                     }
                     if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
+                    {
                         FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+                        TotalProcessed++;
+                    }
                     continue;
                 }
 
                 InterlockedIncrement64(&Queue->StaleCqeDropped);
                 continue;
             }
+
+            TotalProcessed++;
 
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
@@ -1915,7 +1934,8 @@ static NTSTATUS FspRingIoctlQueryCaps(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         FSP_RING_CAP_MULTI_QUEUE |
         FSP_RING_CAP_FASTIO_INLINE |
         FSP_RING_CAP_PULL_SHARED_SQ |
-        FSP_RING_CAP_LIFO_WAKEUP;
+        FSP_RING_CAP_LIFO_WAKEUP |
+        FSP_RING_CAP_CONCURRENT_NONCACHED_WRITE;
     Caps->MaxQueues = FSP_RING_MAX_QUEUES;
     Caps->DefaultQueues = FSP_RING_DEFAULT_QUEUES;
     Caps->MinQueueDepth = FSP_RING_MIN_QUEUE_DEPTH;
@@ -2506,8 +2526,9 @@ static NTSTATUS FspRingDoorbellCore(
         }
 
         BOOLEAN WantWait = (0 != (Flags & FSP_RING_DOORBELL_FLAG_WAIT_SQ));
+        BOOLEAN DidWork = (0 < DrainedCount);
         UINT32 EffectiveTimeoutMs =
-            (0 == In->TimeoutMs || In->TimeoutMs > 1000U) ? 1000U : In->TimeoutMs;
+            (0 == In->TimeoutMs) ? 10000U : ((In->TimeoutMs > 60000U) ? 60000U : In->TimeoutMs);
         UINT64 ExpirationTime = KeQueryInterruptTime() + (UINT64)EffectiveTimeoutMs * 10000ULL;
         BOOLEAN DidMicroRecheck = FALSE;
 
@@ -2557,13 +2578,17 @@ static NTSTATUS FspRingDoorbellCore(
             /* 再次检查是否残留待消费 CQE（保护本轮唤醒前无漏项） */
             if (TargetQ->LocalCqHead != (UINT32)ReadAcquire(&TargetQ->Header->CqTail))
             {
-                DrainedCount += FspRingDrainCqOnce(Session, TargetQ);
+                ULONG ExtraDrained = FspRingDrainCqOnce(Session, TargetQ);
+                DrainedCount += ExtraDrained;
+                if (0 < ExtraDrained)
+                    DidWork = TRUE;
                 continue;
             }
 
-            /* 锁外快照本工作线程槽位能力下界（零嵌套锁） */
+            /* 锁外快照本工作线程槽位能力下界与归槽代号（零嵌套锁，且睡前复检归槽代号杜绝归槽漏唤醒窗口） */
             KIRQL Irql;
             BOOLEAN HasCap, AllowSmall, AllowLarge;
+            LONG SlotEpochSnap = ReadAcquire(&TargetQ->SlotReturnEpoch);
             KeAcquireSpinLock(&TargetQ->PoolLock, &Irql);
             HasCap = (TargetQ->FreeInflightTop > 0);
             AllowSmall = (TargetQ->FreeSmallTop > 0);
@@ -2582,8 +2607,9 @@ static NTSTATUS FspRingDoorbellCore(
             {
                 ShouldStop = TRUE;
             }
-            else if (HasCap && Session->PendingCount > 0 &&
-                     FspRingHasEligiblePendingLocked(Session, AllowSmall, AllowLarge))
+            else if (Session->PendingCount > 0 &&
+                     (ReadAcquire(&TargetQ->SlotReturnEpoch) != SlotEpochSnap ||
+                      (HasCap && FspRingHasEligiblePendingLocked(Session, AllowSmall, AllowLarge))))
             {
                 ShouldRetryPull = TRUE;
             }
@@ -2602,8 +2628,21 @@ static NTSTATUS FspRingDoorbellCore(
                     }
                 }
                 ASSERT(!Session->WorkerIsIdle[QueueId]);
-                LONG pushIdx = InterlockedIncrement(&Session->IdleTop) - 1;
-                Session->IdleStack[pushIdx] = QueueId;
+                /* 严格 LIFO 热核粘滞：刚完成真实 I/O 的热线程压入栈顶；
+                 * 空闲超时重入的冷线程（DidWork==FALSE）沉入栈底，杜绝每 1 秒挤占栈顶导致轻载 4 核轮转。 */
+                if (DidWork)
+                {
+                    LONG pushIdx = InterlockedIncrement(&Session->IdleTop) - 1;
+                    Session->IdleStack[pushIdx] = QueueId;
+                }
+                else
+                {
+                    LONG curTop = Session->IdleTop;
+                    for (LONG i = curTop; i > 0; i--)
+                        Session->IdleStack[i] = Session->IdleStack[i - 1];
+                    Session->IdleStack[0] = QueueId;
+                    InterlockedIncrement(&Session->IdleTop);
+                }
                 Session->WorkerIsIdle[QueueId] = TRUE;
                 InterlockedDecrement(&Session->ActiveWorkers);
                 KeClearEvent(&TargetQ->WakeEvent);

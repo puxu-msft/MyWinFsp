@@ -455,11 +455,55 @@ static NTSTATUS FspFsvolWriteNonCached(
     if (!NT_SUCCESS(Result))
         return Result;
 
-    /* acquire FileNode exclusive Full */
-    Success = DEBUGTEST(90) &&
-        FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, CanWait);
-    if (!Success)
-        return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+        FspFsvolDeviceExtension(FsvolDeviceObject);
+    BOOLEAN SharedLock = FALSE;
+
+    /*
+     * 安全的非缓存并发覆盖写：仅当卷显式开启 ConcurrentNonCachedWrite 且满足全部前置条件
+     * （非 PagingIo、非追加写、非命名流、无偏移溢出、无活跃缓存/Standby 节、文件信息未过期且
+     * WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行，避免 QD>1 争抢排他锁
+     * 掉入 System ExpWorkerThread 串行化；任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
+     */
+    if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+        !PagingIo &&
+        !WriteToEndOfFile &&
+        0 == FileNode->MainFileNode &&
+        0 <= WriteOffset.QuadPart &&
+        (UINT64)WriteOffset.QuadPart <= (UINT64)MAXLONGLONG - (UINT64)WriteLength &&
+        0 == FileObject->SectionObjectPointer->DataSectionObject &&
+        0 == FileObject->SectionObjectPointer->SharedCacheMap)
+    {
+        Success = DEBUGTEST(90) &&
+            FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, CanWait);
+        if (!Success)
+            return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+
+        UINT64 FileInfoExp = (UINT64)ReadAcquire64((volatile LONG64 *)&FileNode->FileInfoExpirationTime);
+        UINT64 CurFileSize = (UINT64)FileNode->Header.FileSize.QuadPart;
+        if (0 == FileObject->SectionObjectPointer->DataSectionObject &&
+            0 == FileObject->SectionObjectPointer->SharedCacheMap &&
+            FspExpirationTimeValidEx(FileInfoExp, KeQueryInterruptTime()) &&
+            CurFileSize <= (UINT64)MAXLONGLONG &&
+            (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize)
+        {
+            SharedLock = TRUE;
+        }
+        else
+        {
+            FspFileNodeRelease(FileNode, Full);
+        }
+    }
+
+acquire_exclusive:
+    if (!SharedLock)
+    {
+        /* acquire FileNode exclusive Full */
+        Success = DEBUGTEST(90) &&
+            FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, CanWait);
+        if (!Success)
+            return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+    }
 
     /* perform oplock check */
     if (!PagingIo)
@@ -486,6 +530,14 @@ static NTSTATUS FspFsvolWriteNonCached(
     /* if this is a non-cached transfer on a cached file then flush and purge the file */
     if (!PagingIo && 0 != FileObject->SectionObjectPointer->DataSectionObject)
     {
+        if (SharedLock)
+        {
+            /* 并发缓存读抢先初始化了 DataSectionObject：释放共享锁退回排他刷缓路径 */
+            FspFileNodeRelease(FileNode, Full);
+            SharedLock = FALSE;
+            goto acquire_exclusive;
+        }
+
         if (!CanWait)
         {
             FspFileNodeRelease(FileNode, Full);
@@ -534,7 +586,8 @@ static NTSTATUS FspFsvolWriteNonCached(
     Request->Req.Write.ConstrainedIo = !!PagingIo;
 
     FspFileNodeSetOwner(FileNode, Full, Request);
-    FspIopRequestContext(Request, RequestIrp) = Irp;
+    FspIopRequestContext(Request, RequestIrp) =
+        (PVOID)((UINT_PTR)Irp | (SharedLock ? FSP_WRITE_CONTEXT_SHARED_FLAG : 0));
 
     FSP_STATISTICS *Statistics = FspFsvolDeviceStatistics(FsvolDeviceObject);
     if (PagingIo)
@@ -668,13 +721,23 @@ NTSTATUS FspFsvolWriteComplete(
     /* if we are top-level */
     if (0 == FspIrpTopFlags(Irp))
     {
-        UINT64 OriginalFileSize = FileNode->Header.FileSize.QuadPart;
+        BOOLEAN SharedLock = 0 !=
+            ((UINT_PTR)FspIopRequestContext(Request, RequestIrp) & FSP_WRITE_CONTEXT_SHARED_FLAG);
 
-        /* update file info */
-        FspFileNodeSetFileInfo(FileNode, FileObject, &Response->Rsp.Write.FileInfo, TRUE);
+        if (SharedLock)
+        {
+            FspFileNodeUpdateSharedWriteFileInfo(FileNode, &Response->Rsp.Write.FileInfo);
+        }
+        else
+        {
+            UINT64 OriginalFileSize = FileNode->Header.FileSize.QuadPart;
 
-        if (OriginalFileSize != Response->Rsp.Write.FileInfo.FileSize)
-            FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED, FALSE);
+            /* update file info */
+            FspFileNodeSetFileInfo(FileNode, FileObject, &Response->Rsp.Write.FileInfo, TRUE);
+
+            if (OriginalFileSize != Response->Rsp.Write.FileInfo.FileSize)
+                FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_SIZE, FILE_ACTION_MODIFIED, FALSE);
+        }
 
         /* update the current file offset if synchronous I/O (and not paging I/O) */
         if (SynchronousIo && !PagingIo)
@@ -683,8 +746,8 @@ NTSTATUS FspFsvolWriteComplete(
                 WriteOffset.QuadPart + Response->IoStatus.Information;
 
         /* mark the file object as modified (if not paging I/O) */
-        if (!PagingIo)
-            SetFlag(FileObject->Flags, FO_FILE_MODIFIED);
+        if (!PagingIo && !FlagOn(FileObject->Flags, FO_FILE_MODIFIED))
+            InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
 
         FspIopResetRequest(Request, 0);
     }
@@ -710,7 +773,7 @@ static VOID FspFsvolWriteNonCachedRequestFini(FSP_FSCTL_TRANSACT_REQ *Request, P
 {
     PAGED_CODE();
 
-    PIRP Irp = Context[RequestIrp];
+    PIRP Irp = (PIRP)((UINT_PTR)Context[RequestIrp] & ~FSP_WRITE_CONTEXT_SHARED_FLAG);
 
     if ((UINT_PTR)Context[RequestCookie] & 1)
     {

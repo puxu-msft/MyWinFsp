@@ -343,6 +343,7 @@ typedef struct _MEMFS_FILE_NODE
     SIZE_T FileSecuritySize;
     PVOID FileSecurity;
     PVOID FileData;
+    SRWLOCK DataLock;
 #if defined(MEMFS_REPARSE_POINTS)
     SIZE_T ReparseDataSize;
     PVOID ReparseData;
@@ -974,8 +975,13 @@ void SlowioWriteThread(
 {
     SlowioSnooze(FileSystem);
 
-    memcpy((PUINT8)FileNode->FileData + Offset, Buffer, (size_t)(EndOffset - Offset));
-    UINT32 BytesTransferred = (ULONG)(EndOffset - Offset);
+    AcquireSRWLockShared(&FileNode->DataLock);
+    UINT64 ClampedEnd = EndOffset;
+    if (ClampedEnd > FileNode->FileInfo.FileSize)
+        ClampedEnd = FileNode->FileInfo.FileSize;
+    UINT32 BytesTransferred = (Offset < ClampedEnd) ? (ULONG)(ClampedEnd - Offset) : 0;
+    if (0 < BytesTransferred)
+        memcpy((PUINT8)FileNode->FileData + Offset, Buffer, (size_t)BytesTransferred);
 
     FSP_FSCTL_TRANSACT_RSP ResponseBuf;
     memset(&ResponseBuf, 0, sizeof ResponseBuf);
@@ -985,6 +991,7 @@ void SlowioWriteThread(
     ResponseBuf.IoStatus.Status = STATUS_SUCCESS;
     ResponseBuf.IoStatus.Information = BytesTransferred;    // bytes written
     MemfsFileNodeGetFileInfo(FileNode, &ResponseBuf.Rsp.Write.FileInfo);
+    ReleaseSRWLockShared(&FileNode->DataLock);
     FspFileSystemSendResponse(FileSystem, &ResponseBuf);
 
     MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
@@ -1022,6 +1029,8 @@ static NTSTATUS GetReparsePointByName(
     PWSTR FileName, BOOLEAN IsDirectory, PVOID Buffer, PSIZE_T PSize);
 #endif
 
+static NTSTATUS SetFileSizeInternalLocked(FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileNode0, UINT64 NewSize, BOOLEAN SetAllocationSize);
 static NTSTATUS SetFileSizeInternal(FSP_FILE_SYSTEM *FileSystem,
     PVOID FileNode0, UINT64 NewSize, BOOLEAN SetAllocationSize);
 
@@ -1519,30 +1528,123 @@ static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,
     UINT64 EndOffset;
     NTSTATUS Result;
 
+    /* 覆盖写走共享 DataLock 支持同文件多核并发写；仅当需扩张文件大小或 WriteToEndOfFile 时走排他锁 */
     if (ConstrainedIo)
     {
+        AcquireSRWLockShared(&FileNode->DataLock);
         if (Offset >= FileNode->FileInfo.FileSize)
+        {
+            ReleaseSRWLockShared(&FileNode->DataLock);
             return STATUS_SUCCESS;
-        EndOffset = Offset + Length;
+        }
+        EndOffset = (Offset <= MAXUINT64 - Length) ? (Offset + Length) : FileNode->FileInfo.FileSize;
         if (EndOffset > FileNode->FileInfo.FileSize)
             EndOffset = FileNode->FileInfo.FileSize;
-    }
-    else
-    {
-        if (WriteToEndOfFile)
-            Offset = FileNode->FileInfo.FileSize;
-        EndOffset = Offset + Length;
-        if (EndOffset > FileNode->FileInfo.FileSize)
+
+#ifdef MEMFS_SLOWIO
+        if (SlowioReturnPending(FileSystem))
         {
-            Result = SetFileSizeInternal(FileSystem, FileNode, EndOffset, FALSE);
-            if (!NT_SUCCESS(Result))
-                return Result;
+            ReleaseSRWLockShared(&FileNode->DataLock);
+            MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
+            try
+            {
+                InterlockedIncrement(&Memfs->SlowioThreadsRunning);
+                std::thread(SlowioWriteThread,
+                    FileSystem, FileNode, Buffer, Offset, EndOffset,
+                    FspFileSystemGetOperationContext()->Request->Hint).
+                    detach();
+                return STATUS_PENDING;
+            }
+            catch (...)
+            {
+                InterlockedDecrement(&Memfs->SlowioThreadsRunning);
+            }
+            AcquireSRWLockShared(&FileNode->DataLock);
+            if (Offset >= FileNode->FileInfo.FileSize)
+            {
+                ReleaseSRWLockShared(&FileNode->DataLock);
+                return STATUS_SUCCESS;
+            }
+            EndOffset = (Offset <= MAXUINT64 - Length) ? (Offset + Length) : FileNode->FileInfo.FileSize;
+            if (EndOffset > FileNode->FileInfo.FileSize)
+                EndOffset = FileNode->FileInfo.FileSize;
+        }
+        else
+        {
+            SlowioSnooze(FileSystem);
+        }
+#endif
+
+        memcpy((PUINT8)FileNode->FileData + Offset, Buffer, (size_t)(EndOffset - Offset));
+        *PBytesTransferred = (ULONG)(EndOffset - Offset);
+        MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+        ReleaseSRWLockShared(&FileNode->DataLock);
+        return STATUS_SUCCESS;
+    }
+
+    if (!WriteToEndOfFile && Offset <= MAXUINT64 - Length)
+    {
+        AcquireSRWLockShared(&FileNode->DataLock);
+        EndOffset = Offset + Length;
+        if (EndOffset <= FileNode->FileInfo.FileSize)
+        {
+#ifdef MEMFS_SLOWIO
+            if (SlowioReturnPending(FileSystem))
+            {
+                ReleaseSRWLockShared(&FileNode->DataLock);
+                MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
+                try
+                {
+                    InterlockedIncrement(&Memfs->SlowioThreadsRunning);
+                    std::thread(SlowioWriteThread,
+                        FileSystem, FileNode, Buffer, Offset, EndOffset,
+                        FspFileSystemGetOperationContext()->Request->Hint).
+                        detach();
+                    return STATUS_PENDING;
+                }
+                catch (...)
+                {
+                    InterlockedDecrement(&Memfs->SlowioThreadsRunning);
+                }
+                AcquireSRWLockShared(&FileNode->DataLock);
+            }
+            else
+            {
+                SlowioSnooze(FileSystem);
+            }
+#endif
+            memcpy((PUINT8)FileNode->FileData + Offset, Buffer, (size_t)(EndOffset - Offset));
+            *PBytesTransferred = (ULONG)(EndOffset - Offset);
+            MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+            ReleaseSRWLockShared(&FileNode->DataLock);
+            return STATUS_SUCCESS;
+        }
+        ReleaseSRWLockShared(&FileNode->DataLock);
+    }
+
+    AcquireSRWLockExclusive(&FileNode->DataLock);
+    if (WriteToEndOfFile)
+        Offset = FileNode->FileInfo.FileSize;
+    EndOffset = Offset + Length;
+    if (EndOffset < Offset)
+    {
+        ReleaseSRWLockExclusive(&FileNode->DataLock);
+        return STATUS_DISK_FULL;
+    }
+    if (EndOffset > FileNode->FileInfo.FileSize)
+    {
+        Result = SetFileSizeInternalLocked(FileSystem, FileNode, EndOffset, FALSE);
+        if (!NT_SUCCESS(Result))
+        {
+            ReleaseSRWLockExclusive(&FileNode->DataLock);
+            return Result;
         }
     }
 
 #ifdef MEMFS_SLOWIO
     if (SlowioReturnPending(FileSystem))
     {
+        ReleaseSRWLockExclusive(&FileNode->DataLock);
         MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
         try
         {
@@ -1557,14 +1659,19 @@ static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,
         {
             InterlockedDecrement(&Memfs->SlowioThreadsRunning);
         }
+        AcquireSRWLockExclusive(&FileNode->DataLock);
     }
-    SlowioSnooze(FileSystem);
+    else
+    {
+        SlowioSnooze(FileSystem);
+    }
 #endif
 
     memcpy((PUINT8)FileNode->FileData + Offset, Buffer, (size_t)(EndOffset - Offset));
 
     *PBytesTransferred = (ULONG)(EndOffset - Offset);
     MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+    ReleaseSRWLockExclusive(&FileNode->DataLock);
 
     return STATUS_SUCCESS;
 }
@@ -1637,7 +1744,7 @@ static NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM *FileSystem,
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS SetFileSizeInternal(FSP_FILE_SYSTEM *FileSystem,
+static NTSTATUS SetFileSizeInternalLocked(FSP_FILE_SYSTEM *FileSystem,
     PVOID FileNode0, UINT64 NewSize, BOOLEAN SetAllocationSize)
 {
     MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
@@ -1670,7 +1777,7 @@ static NTSTATUS SetFileSizeInternal(FSP_FILE_SYSTEM *FileSystem,
                 UINT64 AllocationUnit = MEMFS_SECTOR_SIZE * MEMFS_SECTORS_PER_ALLOCATION_UNIT;
                 UINT64 AllocationSize = (NewSize + AllocationUnit - 1) / AllocationUnit * AllocationUnit;
 
-                NTSTATUS Result = SetFileSizeInternal(FileSystem, FileNode, AllocationSize, TRUE);
+                NTSTATUS Result = SetFileSizeInternalLocked(FileSystem, FileNode, AllocationSize, TRUE);
                 if (!NT_SUCCESS(Result))
                     return Result;
             }
@@ -1683,6 +1790,16 @@ static NTSTATUS SetFileSizeInternal(FSP_FILE_SYSTEM *FileSystem,
     }
 
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS SetFileSizeInternal(FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileNode0, UINT64 NewSize, BOOLEAN SetAllocationSize)
+{
+    MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)FileNode0;
+    AcquireSRWLockExclusive(&FileNode->DataLock);
+    NTSTATUS Result = SetFileSizeInternalLocked(FileSystem, FileNode0, NewSize, SetAllocationSize);
+    ReleaseSRWLockExclusive(&FileNode->DataLock);
+    return Result;
 }
 
 static NTSTATUS SetFileSize(FSP_FILE_SYSTEM *FileSystem,
@@ -2386,6 +2503,7 @@ NTSTATUS MemfsCreateFunnel(
     FSP_FSCTL_VOLUME_PARAMS VolumeParams;
     BOOLEAN CaseInsensitive = !!(Flags & MemfsCaseInsensitive);
     BOOLEAN FlushAndPurgeOnCleanup = !!(Flags & MemfsFlushAndPurgeOnCleanup);
+    BOOLEAN ConcurrentNonCachedWrite = !!(Flags & MemfsConcurrentNonCachedWrite);
     BOOLEAN SupportsPosixUnlinkRename = !(Flags & MemfsLegacyUnlinkRename);
     PWSTR DevicePath = MemfsNet == (Flags & MemfsDeviceMask) ?
         L"" FSP_FSCTL_NET_DEVICE_NAME : L"" FSP_FSCTL_DISK_DEVICE_NAME;
@@ -2456,6 +2574,7 @@ NTSTATUS MemfsCreateFunnel(
     VolumeParams.PassQueryDirectoryFileName = 1;
 #endif
     VolumeParams.FlushAndPurgeOnCleanup = FlushAndPurgeOnCleanup;
+    VolumeParams.ConcurrentNonCachedWrite = ConcurrentNonCachedWrite;
 #if defined(MEMFS_CONTROL)
     VolumeParams.DeviceControl = 1;
 #endif

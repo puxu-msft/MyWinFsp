@@ -110,6 +110,8 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                 argtos(RingStatsPath);
             else if (0 == wcscmp(argp[0], L"--ring-fi-bad-cqe"))
                 RingConfig.FaultInjectBadCqe = 1;
+            else if (0 == wcscmp(argp[0], L"--concurrent-write"))
+                OtherFlags |= MemfsConcurrentNonCachedWrite;
             else if (0 == wcscmp(argp[0], L"--stop-event"))
                 argtos(StopEventName);
             else
@@ -127,13 +129,13 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
             argtos(DebugLogFile);
             break;
         case L'f':
-            OtherFlags = MemfsFlushAndPurgeOnCleanup;
+            OtherFlags |= MemfsFlushAndPurgeOnCleanup;
             break;
         case L'F':
             argtos(FileSystemName);
             break;
         case L'i':
-            OtherFlags = MemfsCaseInsensitive;
+            OtherFlags |= MemfsCaseInsensitive;
             break;
         case L'm':
             argtos(MountPoint);

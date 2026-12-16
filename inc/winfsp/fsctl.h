@@ -245,7 +245,8 @@ enum
     UINT32 SecurityTimeoutValid:1;      /* SecurityTimeout field is valid*/\
     UINT32 StreamInfoTimeoutValid:1;    /* StreamInfoTimeout field is valid */\
     UINT32 EaTimeoutValid:1;            /* EaTimeout field is valid */\
-    UINT32 KmAdditionalReservedFlags:27;\
+    UINT32 ConcurrentNonCachedWrite:1;  /* allow concurrent non-cached overwrite writes */\
+    UINT32 KmAdditionalReservedFlags:26;\
     UINT32 VolumeInfoTimeout;           /* volume info timeout (millis); overrides FileInfoTimeout */\
     UINT32 DirInfoTimeout;              /* dir info timeout (millis); overrides FileInfoTimeout */\
     UINT32 SecurityTimeout;             /* security info timeout (millis); overrides FileInfoTimeout */\

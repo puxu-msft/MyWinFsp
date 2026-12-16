@@ -37,6 +37,8 @@ FSP_DRIVER_DISPATCH FspDeviceControl;
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, FspFastIoDeviceControl)
+#pragma alloc_text(INIT, FspFastIoBufferInitialize)
+#pragma alloc_text(PAGE, FspFastIoBufferFinalize)
 #pragma alloc_text(PAGE, FspFsctlDeviceControl)
 #pragma alloc_text(PAGE, FspFsvrtDeviceControl)
 #pragma alloc_text(PAGE, FspFsvrtDeviceControlStorageQuery)
@@ -50,6 +52,92 @@ enum
 {
     RequestFileNode                     = 0,
 };
+
+enum
+{
+    FspFastIoBufNone                    = 0,
+    FspFastIoBufSingle                  = 1,
+    FspFastIoBufBatch                   = 2,
+    FspFastIoBufPool                    = 3,
+};
+
+#define FSP_FASTIO_SYSTEM_BUFFER_MAX    (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN * 4U)
+
+static NPAGED_LOOKASIDE_LIST FspFastIoTransactLookaside;
+static NPAGED_LOOKASIDE_LIST FspFastIoTransactBatchLookaside;
+static BOOLEAN FspFastIoBuffersInitialized = FALSE;
+
+VOID FspFastIoBufferInitialize(VOID)
+{
+    ULONG LookasideFlags = FspIsNtDdiVersionAvailable(NTDDI_WIN8) ? POOL_NX_ALLOCATION : 0;
+
+    ExInitializeNPagedLookasideList(
+        &FspFastIoTransactLookaside,
+        0, 0,
+        LookasideFlags,
+        FSP_FSCTL_TRANSACT_RSP_SIZEMAX,
+        FSP_ALLOC_INTERNAL_TAG,
+        0);
+    ExInitializeNPagedLookasideList(
+        &FspFastIoTransactBatchLookaside,
+        0, 0,
+        LookasideFlags,
+        FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN,
+        FSP_ALLOC_INTERNAL_TAG,
+        0);
+    FspFastIoBuffersInitialized = TRUE;
+}
+
+VOID FspFastIoBufferFinalize(VOID)
+{
+    PAGED_CODE();
+
+    if (FspFastIoBuffersInitialized)
+    {
+        ExDeleteNPagedLookasideList(&FspFastIoTransactBatchLookaside);
+        ExDeleteNPagedLookasideList(&FspFastIoTransactLookaside);
+        FspFastIoBuffersInitialized = FALSE;
+    }
+}
+
+static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind)
+{
+    if (FspFastIoBuffersInitialized)
+    {
+        if (FSP_FSCTL_TRANSACT_RSP_SIZEMAX >= BufferSize)
+        {
+            *PBufKind = FspFastIoBufSingle;
+            return ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
+        }
+        if (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN >= BufferSize)
+        {
+            *PBufKind = FspFastIoBufBatch;
+            return ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
+        }
+    }
+
+    *PBufKind = FspFastIoBufPool;
+    return FspAllocNonPaged(BufferSize);
+}
+
+static inline VOID FspFastIoFreeSystemBuffer(PVOID SystemBuffer, ULONG BufKind)
+{
+    if (0 == SystemBuffer)
+        return;
+
+    switch (BufKind)
+    {
+    case FspFastIoBufSingle:
+        ExFreeToNPagedLookasideList(&FspFastIoTransactLookaside, SystemBuffer);
+        break;
+    case FspFastIoBufBatch:
+        ExFreeToNPagedLookasideList(&FspFastIoTransactBatchLookaside, SystemBuffer);
+        break;
+    default:
+        FspFree(SystemBuffer);
+        break;
+    }
+}
 
 BOOLEAN FspFastIoDeviceControl(
     PFILE_OBJECT FileObject,
@@ -89,39 +177,69 @@ BOOLEAN FspFastIoDeviceControl(
         FSP_RETURN();
     }
 
+    BOOLEAN IsBatch = (FSP_IOCTL_TRANSACT_BATCH == IoControlCode);
     Result = DEBUGTEST(50) &&
         CanWait &&
-        FSP_IOCTL_TRANSACT == IoControlCode &&
+        (FSP_IOCTL_TRANSACT == IoControlCode || IsBatch) &&
         FspFsctlDeviceExtensionKind == FspDeviceExtension(DeviceObject)->Kind &&
         0 != FileObject->FsContext2;
     if (!Result)
         FSP_RETURN();
 
     if (0 != InputBufferLength &&
-        FSP_FSCTL_DEFAULT_ALIGN_UP(sizeof(FSP_FSCTL_TRANSACT_RSP)) > InputBufferLength)
+        (0 == InputBuffer ||
+            FSP_FSCTL_DEFAULT_ALIGN_UP(sizeof(FSP_FSCTL_TRANSACT_RSP)) > InputBufferLength))
+    {
+        IoStatus->Information = 0;
         FSP_RETURN(IoStatus->Status = STATUS_INVALID_PARAMETER);
-    if (0 != OutputBufferLength &&
-        FSP_FSCTL_TRANSACT_BUFFER_SIZEMIN > OutputBufferLength)
-        FSP_RETURN(IoStatus->Status = STATUS_BUFFER_TOO_SMALL);
+    }
+
+    ULONG MinOutputSize = IsBatch ?
+        FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN : FSP_FSCTL_TRANSACT_BUFFER_SIZEMIN;
+    if (0 != OutputBufferLength)
+    {
+        if (0 == OutputBuffer)
+        {
+            IoStatus->Information = 0;
+            FSP_RETURN(IoStatus->Status = STATUS_INVALID_PARAMETER);
+        }
+        if (MinOutputSize > OutputBufferLength)
+        {
+            IoStatus->Information = 0;
+            FSP_RETURN(IoStatus->Status = STATUS_BUFFER_TOO_SMALL);
+        }
+    }
+
+    ULONG BufferSize = InputBufferLength > OutputBufferLength ? InputBufferLength : OutputBufferLength;
+    if (FSP_FASTIO_SYSTEM_BUFFER_MAX < BufferSize)
+        FSP_RETURN(Result = FALSE);
 
     PVOID SystemBuffer = 0;
+    ULONG BufKind = FspFastIoBufNone;
+    KPROCESSOR_MODE PrevMode = ExGetPreviousMode();
 
-    if (0 != InputBufferLength || 0 != OutputBufferLength)
+    if (0 != BufferSize)
     {
-        SystemBuffer = FspAllocNonPaged(
-            InputBufferLength > OutputBufferLength ? InputBufferLength : OutputBufferLength);
+        SystemBuffer = FspFastIoAllocSystemBuffer(BufferSize, &BufKind);
         if (0 == SystemBuffer)
             FSP_RETURN(Result = FALSE);
-        if (0 != InputBuffer)
-            try
+
+        try
+        {
+            if (0 != InputBufferLength)
             {
+                if (UserMode == PrevMode)
+                    ProbeForRead(InputBuffer, InputBufferLength, 1);
                 RtlCopyMemory(SystemBuffer, InputBuffer, InputBufferLength);
             }
-            except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                FspFree(SystemBuffer);
-                FSP_RETURN(Result = FALSE);
-            }
+            if (0 != OutputBufferLength && UserMode == PrevMode)
+                ProbeForWrite(OutputBuffer, OutputBufferLength, 1);
+        }
+        except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            FspFastIoFreeSystemBuffer(SystemBuffer, BufKind);
+            FSP_RETURN(Result = FALSE);
+        }
     }
 
     ASSERT(0 == IoGetTopLevelIrp());
@@ -130,7 +248,7 @@ BOOLEAN FspFastIoDeviceControl(
     IoStatus->Status = FspVolumeFastTransact(
         FileObject->FsContext2,
         IoControlCode,
-        SystemBuffer,
+        0 != InputBufferLength ? SystemBuffer : 0,
         InputBufferLength,
         0 != OutputBufferLength ? SystemBuffer : 0,
         OutputBufferLength,
@@ -141,17 +259,27 @@ BOOLEAN FspFastIoDeviceControl(
 
     if (0 != SystemBuffer)
     {
-        if (NT_SUCCESS(IoStatus->Status) && 0 != OutputBuffer)
-            try
+        if (NT_SUCCESS(IoStatus->Status) && 0 != OutputBufferLength && 0 != IoStatus->Information)
+        {
+            if (IoStatus->Information > OutputBufferLength)
             {
-                RtlCopyMemory(OutputBuffer, SystemBuffer, IoStatus->Information);
-            }
-            except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                IoStatus->Status = GetExceptionCode();
+                IoStatus->Status = STATUS_BUFFER_OVERFLOW;
                 IoStatus->Information = 0;
             }
-        FspFree(SystemBuffer);
+            else
+            {
+                try
+                {
+                    RtlCopyMemory(OutputBuffer, SystemBuffer, IoStatus->Information);
+                }
+                except (EXCEPTION_EXECUTE_HANDLER)
+                {
+                    IoStatus->Status = GetExceptionCode();
+                    IoStatus->Information = 0;
+                }
+            }
+        }
+        FspFastIoFreeSystemBuffer(SystemBuffer, BufKind);
     }
 
     FSP_LEAVE_BOOL(

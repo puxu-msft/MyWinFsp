@@ -780,6 +780,9 @@ VOID FspSiloFinalize(VOID);
 VOID FspSiloEnumerate(FSP_SILO_ENUM_CALLBACK EnumFn);
 
 /* process buffers */
+#define FSP_WRITE_CONTEXT_SHARED_FLAG   ((UINT_PTR)1)
+VOID FspFastIoBufferInitialize(VOID);
+VOID FspFastIoBufferFinalize(VOID);
 #define FspProcessBufferSizeMax         (64 * 1024)
 NTSTATUS FspProcessBufferInitialize(VOID);
 VOID FspProcessBufferFinalize(VOID);
@@ -1744,6 +1747,7 @@ typedef struct FSP_FILE_NODE
     ULONG EaChangeNumber;
     ULONG EaChangeCount;
     BOOLEAN TruncateOnClose;
+    PVOID StandbySkipDataSection;
     FILE_LOCK FileLock;
 #if (NTDDI_VERSION < NTDDI_WIN8)
     OPLOCK Oplock;
@@ -1887,6 +1891,8 @@ BOOLEAN FspFileNodeTryGetFileInfoByName(PDEVICE_OBJECT FsvolDeviceObject, PIRP I
     PUNICODE_STRING FileName, FSP_FSCTL_FILE_INFO *FileInfo);
 VOID FspFileNodeSetFileInfo(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
     const FSP_FSCTL_FILE_INFO *FileInfo, BOOLEAN TruncateOnClose);
+VOID FspFileNodeUpdateSharedWriteFileInfo(FSP_FILE_NODE *FileNode,
+    const FSP_FSCTL_FILE_INFO *FileInfo);
 BOOLEAN FspFileNodeTrySetFileInfoAndSecurityOnOpen(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
     const FSP_FSCTL_FILE_INFO *FileInfo,
     const PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG SecurityDescriptorSize,

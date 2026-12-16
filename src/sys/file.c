@@ -66,6 +66,8 @@ BOOLEAN FspFileNodeTryGetFileInfoByName(PDEVICE_OBJECT FsvolDeviceObject, PIRP I
     PUNICODE_STRING FileName, FSP_FSCTL_FILE_INFO *FileInfo);
 VOID FspFileNodeSetFileInfo(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
     const FSP_FSCTL_FILE_INFO *FileInfo, BOOLEAN TruncateOnClose);
+VOID FspFileNodeUpdateSharedWriteFileInfo(FSP_FILE_NODE *FileNode,
+    const FSP_FSCTL_FILE_INFO *FileInfo);
 BOOLEAN FspFileNodeTrySetFileInfoAndSecurityOnOpen(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
     const FSP_FSCTL_FILE_INFO *FileInfo,
     const PSECURITY_DESCRIPTOR SecurityDescriptor, ULONG SecurityDescriptorSize,
@@ -153,6 +155,7 @@ VOID FspFileNodeOplockComplete(PVOID Context, PIRP Irp);
 #pragma alloc_text(PAGE, FspFileNodeTryGetFileInfo)
 #pragma alloc_text(PAGE, FspFileNodeTryGetFileInfoByName)
 #pragma alloc_text(PAGE, FspFileNodeSetFileInfo)
+#pragma alloc_text(PAGE, FspFileNodeUpdateSharedWriteFileInfo)
 #pragma alloc_text(PAGE, FspFileNodeTrySetFileInfoAndSecurityOnOpen)
 #pragma alloc_text(PAGE, FspFileNodeTrySetFileInfo)
 #pragma alloc_text(PAGE, FspFileNodeInvalidateFileInfo)
@@ -1002,6 +1005,7 @@ VOID FspFileNodeCleanupComplete(FSP_FILE_NODE *FileNode, PFILE_OBJECT FileObject
         }
 
         FileNode->TruncateOnClose = FALSE;
+        FileNode->StandbySkipDataSection = 0;
     }
 
     FspFsvolDeviceUnlockContextTable(FsvolDeviceObject);
@@ -1119,7 +1123,9 @@ NTSTATUS FspFileNodeFlushAndPurgeCache(FSP_FILE_NODE *FileNode,
     IO_STATUS_BLOCK IoStatus = { STATUS_SUCCESS };
 
     FlushOffset.QuadPart = FlushOffset64;
-    if (FILE_WRITE_TO_END_OF_FILE == FlushOffset.LowPart && -1L == FlushOffset.HighPart)
+    if (0 == FlushOffset64 && 0 == FlushLength)
+        PFlushOffset = 0;
+    else if (FILE_WRITE_TO_END_OF_FILE == FlushOffset.LowPart && -1L == FlushOffset.HighPart)
     {
         if (FspFileNodeTryGetFileInfo(FileNode, &FileInfo))
             FlushOffset.QuadPart = FileInfo.FileSize;
@@ -1718,23 +1724,36 @@ VOID FspFileNodeGetFileInfo(FSP_FILE_NODE *FileNode, FSP_FSCTL_FILE_INFO *FileIn
 {
     PAGED_CODE();
 
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+        FspFsvolDeviceExtension(FileNode->FsvolDeviceObject);
+    BOOLEAN UseFastMutex =
+        FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+        0 == FileNode->MainFileNode;
+
+    if (UseFastMutex)
+        ExAcquireFastMutex(&FileNode->NonPaged->HeaderFastMutex);
+
     FileInfo->AllocationSize = FileNode->Header.AllocationSize.QuadPart;
     FileInfo->FileSize = FileNode->Header.FileSize.QuadPart;
 
     UINT32 FileAttributesMask = ~(UINT32)0;
+    FSP_FILE_NODE *MainNode = FileNode;
     if (0 != FileNode->MainFileNode)
     {
         FileAttributesMask = ~(UINT32)FILE_ATTRIBUTE_DIRECTORY;
-        FileNode = FileNode->MainFileNode;
+        MainNode = FileNode->MainFileNode;
     }
 
-    FileInfo->FileAttributes = FileNode->FileAttributes & FileAttributesMask;
-    FileInfo->ReparseTag = FileNode->ReparseTag;
-    FileInfo->CreationTime = FileNode->CreationTime;
-    FileInfo->LastAccessTime = FileNode->LastAccessTime;
-    FileInfo->LastWriteTime = FileNode->LastWriteTime;
-    FileInfo->ChangeTime = FileNode->ChangeTime;
-    FileInfo->EaSize = FileNode->EaSize;
+    FileInfo->FileAttributes = MainNode->FileAttributes & FileAttributesMask;
+    FileInfo->ReparseTag = MainNode->ReparseTag;
+    FileInfo->CreationTime = MainNode->CreationTime;
+    FileInfo->LastAccessTime = MainNode->LastAccessTime;
+    FileInfo->LastWriteTime = MainNode->LastWriteTime;
+    FileInfo->ChangeTime = MainNode->ChangeTime;
+    FileInfo->EaSize = MainNode->EaSize;
+
+    if (UseFastMutex)
+        ExReleaseFastMutex(&FileNode->NonPaged->HeaderFastMutex);
 }
 
 BOOLEAN FspFileNodeTryGetFileInfo(FSP_FILE_NODE *FileNode, FSP_FSCTL_FILE_INFO *FileInfo)
@@ -1748,6 +1767,33 @@ BOOLEAN FspFileNodeTryGetFileInfo(FSP_FILE_NODE *FileNode, FSP_FSCTL_FILE_INFO *
         /* if this is a stream the main file basic info must have not expired as well! */
         if (!FspExpirationTimeValidEx(FileNode->MainFileNode->BasicInfoExpirationTime, CurrentTime))
             return FALSE;
+        if (!FspExpirationTimeValidEx(FileNode->FileInfoExpirationTime, CurrentTime))
+            return FALSE;
+        FspFileNodeGetFileInfo(FileNode, FileInfo);
+        return TRUE;
+    }
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+        FspFsvolDeviceExtension(FileNode->FsvolDeviceObject);
+    if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite)
+    {
+        ExAcquireFastMutex(&FileNode->NonPaged->HeaderFastMutex);
+        if (!FspExpirationTimeValidEx(FileNode->FileInfoExpirationTime, CurrentTime))
+        {
+            ExReleaseFastMutex(&FileNode->NonPaged->HeaderFastMutex);
+            return FALSE;
+        }
+        FileInfo->AllocationSize = FileNode->Header.AllocationSize.QuadPart;
+        FileInfo->FileSize = FileNode->Header.FileSize.QuadPart;
+        FileInfo->FileAttributes = FileNode->FileAttributes;
+        FileInfo->ReparseTag = FileNode->ReparseTag;
+        FileInfo->CreationTime = FileNode->CreationTime;
+        FileInfo->LastAccessTime = FileNode->LastAccessTime;
+        FileInfo->LastWriteTime = FileNode->LastWriteTime;
+        FileInfo->ChangeTime = FileNode->ChangeTime;
+        FileInfo->EaSize = FileNode->EaSize;
+        ExReleaseFastMutex(&FileNode->NonPaged->HeaderFastMutex);
+        return TRUE;
     }
 
     if (!FspExpirationTimeValidEx(FileNode->FileInfoExpirationTime, CurrentTime))
@@ -1938,6 +1984,60 @@ VOID FspFileNodeSetFileInfo(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
             }
         }
     }
+}
+
+VOID FspFileNodeUpdateSharedWriteFileInfo(FSP_FILE_NODE *FileNode,
+    const FSP_FSCTL_FILE_INFO *FileInfo)
+{
+    PAGED_CODE();
+
+    ASSERT(0 == FileNode->MainFileNode);
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+        FspFsvolDeviceExtension(FileNode->FsvolDeviceObject);
+    UINT64 NewExpiration =
+        FspExpirationTimeFromMillis(FsvolDeviceExtension->VolumeParams.FileInfoTimeout);
+
+    /*
+     * 持共享锁完成严格覆盖写时，禁止无同步修改 Header.FileSize/AllocationSize 或调用 CcSetFileSizes。
+     * 通过 HeaderFastMutex（APC_LEVEL，可安全访问 PagedPool FileNode）串行化时间戳与变更号更新；
+     * 若用户态返回了与预期不同的 FileSize，则仅令缓存 FileInfo 过期由后续查询安全刷新。
+     */
+    ExAcquireFastMutex(&FileNode->NonPaged->HeaderFastMutex);
+
+    UINT64 AllocationUnit = FsvolDeviceExtension->VolumeParams.SectorSize *
+        FsvolDeviceExtension->VolumeParams.SectorsPerAllocationUnit;
+    UINT64 NormAlloc = FileInfo->AllocationSize > FileInfo->FileSize ?
+        FileInfo->AllocationSize : FileInfo->FileSize;
+    NormAlloc = (NormAlloc + AllocationUnit - 1) / AllocationUnit * AllocationUnit;
+
+    if (FileInfo->FileSize != (UINT64)FileNode->Header.FileSize.QuadPart ||
+        NormAlloc != (UINT64)FileNode->Header.AllocationSize.QuadPart ||
+        FileInfo->FileAttributes != FileNode->FileAttributes ||
+        FileInfo->ReparseTag != FileNode->ReparseTag ||
+        FileInfo->EaSize != FileNode->EaSize)
+    {
+        /* 任何结构性元数据或属性变化均直接令缓存快照失效，交由后续排他查询权威刷新 */
+        FileNode->FileInfoExpirationTime = 0;
+        FileNode->BasicInfoExpirationTime = 0;
+    }
+    else
+    {
+        if (FileInfo->LastAccessTime > FileNode->LastAccessTime)
+            FileNode->LastAccessTime = FileInfo->LastAccessTime;
+        if (FileInfo->LastWriteTime > FileNode->LastWriteTime)
+            FileNode->LastWriteTime = FileInfo->LastWriteTime;
+        if (FileInfo->ChangeTime > FileNode->ChangeTime)
+            FileNode->ChangeTime = FileInfo->ChangeTime;
+        /* 若已失效（ExpirationTime == 0）绝不由迟到完成项撤销失效 */
+        if (0 != FileNode->FileInfoExpirationTime && NewExpiration > FileNode->FileInfoExpirationTime)
+            FileNode->FileInfoExpirationTime = NewExpiration;
+        if (0 != FileNode->BasicInfoExpirationTime && NewExpiration > FileNode->BasicInfoExpirationTime)
+            FileNode->BasicInfoExpirationTime = NewExpiration;
+    }
+    FileNode->FileInfoChangeNumber++;
+
+    ExReleaseFastMutex(&FileNode->NonPaged->HeaderFastMutex);
 }
 
 BOOLEAN FspFileNodeTrySetFileInfoAndSecurityOnOpen(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,

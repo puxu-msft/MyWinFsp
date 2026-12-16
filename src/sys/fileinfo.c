@@ -1084,6 +1084,8 @@ static NTSTATUS FspFsvolQueryInformation(
 
     FspFileNodeSetOwner(FileNode, Full, Request);
     FspIopRequestContext(Request, RequestFileNode) = FileNode;
+    FspIopRequestContext(Request, RequestInfoChangeNumber) =
+        (PVOID)(UINT_PTR)FspFileNodeFileInfoChangeNumber(FileNode);
     FspIopRequestContext(Request, RequestAllInformationResult) = (PVOID)(ULONG)AllInformationResult;
     FspIopRequestContext(Request, RequestAllInformationBuffer) = AllInformationBuffer;
 
@@ -1119,8 +1121,6 @@ NTSTATUS FspFsvolQueryInformationComplete(
 
     if (0 != FspIopRequestContext(Request, RequestFileNode))
     {
-        FspIopRequestContext(Request, RequestInfoChangeNumber) = (PVOID)
-            FspFileNodeFileInfoChangeNumber(FileNode);
         FspIopRequestContext(Request, RequestFileNode) = 0;
 
         FspFileNodeReleaseOwner(FileNode, Full, Request);

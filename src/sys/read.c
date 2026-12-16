@@ -259,16 +259,60 @@ static NTSTATUS FspFsvolReadCached(
     /* initialize cache if not already initialized! */
     if (0 == FileObject->PrivateCacheMap)
     {
-        FileSizes.AllocationSize.QuadPart = FileInfo.AllocationSize;
-        FileSizes.FileSize.QuadPart = FileInfo.FileSize;
-        FileSizes.ValidDataLength.QuadPart = MAXLONGLONG;
-
-        Result = FspCcInitializeCacheMap(FileObject, &FileSizes, FALSE,
-            &FspCacheManagerCallbacks, FileNode);
-        if (!NT_SUCCESS(Result))
+        FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+            FspFsvolDeviceExtension(FsvolDeviceObject);
+        if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+            0 == FileObject->SectionObjectPointer->SharedCacheMap)
         {
+            /*
+             * 首次建立缓存映射时与在途并发非缓存覆盖写互斥：先升级为排他 Full 锁等待所有
+             * 共享覆盖写完成并重检文件大小，再建立 CacheMap 后退回共享 Main 锁继续读路径。
+             */
             FspFileNodeRelease(FileNode, Main);
-            return Result;
+            if (!CanWait)
+                return FspWqRepostIrpWorkItem(Irp, FspFsvolReadCached, 0);
+
+            FspFileNodeAcquireExclusive(FileNode, Full);
+            FspFileNodeGetFileInfo(FileNode, &FileInfo);
+            if ((UINT64)ReadOffset.QuadPart >= FileInfo.FileSize)
+            {
+                FspFileNodeRelease(FileNode, Full);
+                return STATUS_END_OF_FILE;
+            }
+            ReadLength = IrpSp->Parameters.Read.Length;
+            if ((UINT64)ReadLength > FileInfo.FileSize - ReadOffset.QuadPart)
+                ReadLength = (ULONG)(FileInfo.FileSize - ReadOffset.QuadPart);
+
+            if (0 == FileObject->PrivateCacheMap)
+            {
+                FileSizes.AllocationSize.QuadPart = FileInfo.AllocationSize;
+                FileSizes.FileSize.QuadPart = FileInfo.FileSize;
+                FileSizes.ValidDataLength.QuadPart = MAXLONGLONG;
+
+                Result = FspCcInitializeCacheMap(FileObject, &FileSizes, FALSE,
+                    &FspCacheManagerCallbacks, FileNode);
+                if (!NT_SUCCESS(Result))
+                {
+                    FspFileNodeRelease(FileNode, Full);
+                    return Result;
+                }
+            }
+            FspFileNodeRelease(FileNode, Full);
+            FspFileNodeAcquireShared(FileNode, Main);
+        }
+        else
+        {
+            FileSizes.AllocationSize.QuadPart = FileInfo.AllocationSize;
+            FileSizes.FileSize.QuadPart = FileInfo.FileSize;
+            FileSizes.ValidDataLength.QuadPart = MAXLONGLONG;
+
+            Result = FspCcInitializeCacheMap(FileObject, &FileSizes, FALSE,
+                &FspCacheManagerCallbacks, FileNode);
+            if (!NT_SUCCESS(Result))
+            {
+                FspFileNodeRelease(FileNode, Main);
+                return Result;
+            }
         }
     }
 
@@ -389,10 +433,43 @@ static NTSTATUS FspFsvolReadNonCached(
 
         /* need to acquire exclusive for flushing */
         FspFileNodeAcquireExclusive(FileNode, Full);
-        Result = FspFileNodeFlushAndPurgeCache(FileNode,
-            IrpSp->Parameters.Read.ByteOffset.QuadPart,
-            IrpSp->Parameters.Read.Length,
-            FALSE);
+        PVOID CurDataSection = FileObject->SectionObjectPointer->DataSectionObject;
+        if (0 != CurDataSection)
+        {
+            if (0 == FileObject->SectionObjectPointer->SharedCacheMap &&
+                0 == FileObject->SectionObjectPointer->ImageSectionObject &&
+                !MmDoesFileHaveUserWritableReferences(FileObject->SectionObjectPointer) &&
+                FileNode->StandbySkipDataSection != CurDataSection)
+            {
+                /*
+                 * Flush the full file and close an unreferenced Standby DataSectionObject
+                 * (DelayClose=FALSE: strictly no-op if any user CreateFileMapping/MapViewOfFile
+                 * or section ref exists). If MmForceSectionClosed returns FALSE (e.g. active
+                 * read-only MapViewOfFile), record StandbySkipDataSection to back off to normal
+                 * range flushes and avoid repeated full-file flushes.
+                 */
+                Result = FspFileNodeFlushAndPurgeCache(FileNode, 0, 0, FALSE);
+                if (NT_SUCCESS(Result))
+                {
+                    if (!MmForceSectionClosed(&FileNode->NonPaged->SectionObjectPointers, FALSE))
+                        FileNode->StandbySkipDataSection = CurDataSection;
+                    else
+                        FileNode->StandbySkipDataSection = 0;
+                }
+            }
+            else
+            {
+                Result = FspFileNodeFlushAndPurgeCache(FileNode,
+                    IrpSp->Parameters.Read.ByteOffset.QuadPart,
+                    IrpSp->Parameters.Read.Length,
+                    FALSE);
+            }
+        }
+        else
+        {
+            FileNode->StandbySkipDataSection = 0;
+            Result = STATUS_SUCCESS;
+        }
         FspFileNodeRelease(FileNode, Full);
         if (!NT_SUCCESS(Result))
             return Result;

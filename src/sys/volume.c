@@ -240,6 +240,7 @@ static NTSTATUS FspVolumeCreateNoLock(
         VolumeParams.IrpCapacity = FspFsctlIrpCapacityDefault;
     if (sizeof(FSP_FSCTL_VOLUME_PARAMS_V0) >= VolumeParams.Version)
     {
+        VolumeParams.ConcurrentNonCachedWrite = 0;
         VolumeParams.VolumeInfoTimeout = VolumeParams.FileInfoTimeout;
         VolumeParams.DirInfoTimeout = VolumeParams.FileInfoTimeout;
         VolumeParams.SecurityTimeout = VolumeParams.FileInfoTimeout;
@@ -1225,7 +1226,11 @@ NTSTATUS FspVolumeFastTransact(
             }
             else
             {
+                SIZE_T AlignedReqSize = FSP_FSCTL_DEFAULT_ALIGN_UP(PendingIrpRequest->Size);
                 RtlCopyMemory(Request, PendingIrpRequest, PendingIrpRequest->Size);
+                if (AlignedReqSize > PendingIrpRequest->Size)
+                    RtlZeroMemory((PUINT8)Request + PendingIrpRequest->Size,
+                        AlignedReqSize - PendingIrpRequest->Size);
                 Request = FspFsctlTransactProduceRequest(Request, PendingIrpRequest->Size);
             }
 
