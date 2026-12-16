@@ -27,7 +27,7 @@ extern "C" {
 
 /* 协议魔数与版本号 */
 #define FSP_RING_MAGIC                  0x52505346U /* 'FSPR' (little-endian) */
-#define FSP_RING_PROTOCOL_VERSION       0x00010000U /* v1.0 */
+#define FSP_RING_PROTOCOL_VERSION       0x00010001U /* v1.1 (5-cacheline header) */
 
 /* FSP-Ring v1 控制面 IOCTL（仅用于已创建卷的控制句柄 FileObject->FsContext2） */
 #define FSP_IOCTL_RING_QUERY_CAPS       \

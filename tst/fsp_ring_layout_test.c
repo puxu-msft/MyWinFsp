@@ -12,7 +12,7 @@
 #include <winfsp/winfsp.h>
 #pragma warning(pop)
 
-_Static_assert(FSP_RING_PROTOCOL_VERSION == 0x00010000U, "Version mismatch");
+_Static_assert(FSP_RING_PROTOCOL_VERSION == 0x00010001U, "Version mismatch");
 _Static_assert(FSP_RING_MAGIC == 0x52505346U, "Magic mismatch");
 _Static_assert(sizeof(FSP_RING_QUEUE_HEADER) == 320, "Header size != 320");
 _Static_assert(_Alignof(FSP_RING_QUEUE_HEADER) == 64, "Header align != 64");

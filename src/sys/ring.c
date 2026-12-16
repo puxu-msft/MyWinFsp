@@ -33,7 +33,7 @@
 typedef struct _FSP_RING_INFLIGHT_ENTRY
 {
     volatile LONG StateAndGen;
-    volatile LONG CqeReturnedDuringCancel;
+    volatile LONG CqeReturnedGen; /* 仅当等于当前代际 Generation 时才表示本次取消窗口内已收到匹配 CQE */
     UINT32 SlotIndex;
     UINT32 Generation;
     UINT32 ExpectedKind;
@@ -50,6 +50,9 @@ typedef struct _FSP_RING_SESSION
     PDEVICE_OBJECT FsvolDeviceObject;
     PEPROCESS OwnerProcess;
     HANDLE OwnerProcessId;
+
+    /* 显式会话对象引用计数（初值 1 归属卷绑定；异步工作项额外持有 1；归零才 FspFree） */
+    volatile LONG SessionRefCount;
 
     /* 会话状态与发布者排空保护 */
     volatile LONG State;
@@ -165,7 +168,33 @@ static FSP_RING_SESSION *FspRingAcquireSessionRef(FSP_FSVOL_DEVICE_EXTENSION *Ex
     return Session;
 }
 
-/* 零动态分配排队嵌入式异步清理工作项（RINGPOC-04） */
+static VOID FspRingSessionAddRef(FSP_RING_SESSION *Session)
+{
+    InterlockedIncrement(&Session->SessionRefCount);
+}
+
+static VOID FspRingSessionRelease(FSP_RING_SESSION *Session)
+{
+    if (0 != InterlockedDecrement(&Session->SessionRefCount))
+        return;
+
+    if (0 != Session->Inflight)
+        FspFree(Session->Inflight);
+    if (0 != Session->FreeInflightStack)
+        FspFree(Session->FreeInflightStack);
+    if (0 != Session->FreeSmallStack)
+        FspFree(Session->FreeSmallStack);
+    if (0 != Session->FreeLargeStack)
+        FspFree(Session->FreeLargeStack);
+
+    PDEVICE_OBJECT FsvolDeviceObject = Session->FsvolDeviceObject;
+    FspFree(Session);
+
+    if (0 != FsvolDeviceObject)
+        FspDeviceDereference(FsvolDeviceObject);
+}
+
+/* 零动态分配排队嵌入式异步清理工作项，并持有独立的 SessionRefCount 防并发 DETACH UAF */
 static VOID FspRingQueueAsyncCleanup(FSP_RING_SESSION *Session)
 {
     if (0 != InterlockedCompareExchange(&Session->AsyncCleanupQueued, 1, 0))
@@ -173,6 +202,7 @@ static VOID FspRingQueueAsyncCleanup(FSP_RING_SESSION *Session)
 
     if (FspDeviceReference(Session->FsvolDeviceObject))
     {
+        FspRingSessionAddRef(Session);
         ExInitializeWorkItem(&Session->AsyncCleanupWorkItem, FspRingAsyncCleanupWork, Session);
         ExQueueWorkItem(&Session->AsyncCleanupWorkItem, DelayedWorkQueue);
     }
@@ -402,7 +432,7 @@ static BOOLEAN FspRingReserveEntryAndSlot(
     Entry->DataOffset = DataOffset;
     Entry->RequestId = FspRingMakeRequestId(Session->Epoch, Entry->Generation, EntryIdx);
     Entry->Irp = 0;
-    InterlockedExchange(&Entry->CqeReturnedDuringCancel, 0);
+    InterlockedExchange(&Entry->CqeReturnedGen, 0);
     InterlockedExchange(&Entry->StateAndGen,
         FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_PREPARING, Entry->Generation));
 
@@ -428,7 +458,7 @@ static VOID FspRingReleaseEntryAndSlot(
     Entry->DataOffset = 0;
     Entry->ExpectedKind = 0;
     Entry->ExpectedLength = 0;
-    InterlockedExchange(&Entry->CqeReturnedDuringCancel, 0);
+    InterlockedExchange(&Entry->CqeReturnedGen, 0);
 
     KeAcquireSpinLock(&Session->PoolLock, &Irql);
 
@@ -901,15 +931,12 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session)
                     InterlockedIncrement64(&Session->InvalidCqeDropped);
                     continue;
                 }
-                /* 取消方仍在独占摘取/完成 IRP：只置位标志绝不提前清空/复用槽位 */
-                InterlockedExchange(&Entry->CqeReturnedDuringCancel, 1);
+                /* 取消方仍在独占摘取/完成 IRP：写入代际绑定标志 CqeReturnedGen = cqeGen，绝不提前归槽 */
+                InterlockedExchange(&Entry->CqeReturnedGen, (LONG)cqeGen);
                 KeMemoryBarrier();
-                /* 若取消方恰好刚迁到 CANCELED_WAIT_CQE，竞争唯一归槽权 */
+                /* 若取消方恰好刚迁到 CANCELED_WAIT_CQE，竞争唯一归槽权（不在非赢家侧覆盖 CqeReturnedGen） */
                 if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
-                {
-                    InterlockedExchange(&Entry->CqeReturnedDuringCancel, 0);
                     FspRingReleaseEntryAndSlot(Session, Entry);
-                }
                 continue;
             }
 
@@ -921,10 +948,7 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session)
                     continue;
                 }
                 if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
-                {
-                    InterlockedExchange(&Entry->CqeReturnedDuringCancel, 0);
                     FspRingReleaseEntryAndSlot(Session, Entry);
-                }
                 continue;
             }
 
@@ -1045,9 +1069,10 @@ static VOID FspRingDrainAndCancelIrps(FSP_RING_SESSION *Session, BOOLEAN CancelA
 {
     KIRQL Irql;
 
-    InterlockedExchange(&Session->State, FSP_RING_STATE_DRAINING);
+    /* 保持 FAULTED 状态不被覆盖为 DRAINING（仅从 ACTIVE 迁至 DRAINING） */
+    InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
     if (0 != Session->Header)
-        InterlockedExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING);
+        InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
     FspRingWakeUserIfNeeded(Session, TRUE);
 
     /* 确保 PublishRundown 只等待一次，其他并发调用方等待 RundownDoneEvent */
@@ -1121,6 +1146,9 @@ static VOID FspRingAsyncCleanupWork(PVOID Context)
 
     /* 通过统一的 RingLock 原子摘取路径销毁该会话，保证单次释放且绝不与泵线程自死锁 */
     FspRingVolumeDetachInternal(FsvolDeviceObject, TargetSession, TRUE, 0);
+
+    /* 归还工作项持有的独立 SessionRefCount 与 FsvolDeviceObject 引用，杜绝与并发 DETACH 的 UAF */
+    FspRingSessionRelease(TargetSession);
     FspDeviceDereference(FsvolDeviceObject);
 }
 
@@ -1136,7 +1164,7 @@ static VOID FspRingKernelPumpThread(PVOID Context)
 
     for (;;)
     {
-        /* 检查守护进程是否已死亡或会话已触发非法游标故障态（RING-03 / RINGPOC-04 / RINGPOC-05） */
+        /* 检查守护进程是否已死亡或会话已触发非法游标故障态 */
         BOOLEAN ProcDead = (STATUS_PENDING != PsGetProcessExitStatus(Session->OwnerProcess));
         BOOLEAN IsFaulted = (0 != InterlockedCompareExchange(&Session->Faulted, 0, 0));
         if (ProcDead || IsFaulted)
@@ -1144,17 +1172,18 @@ static VOID FspRingKernelPumpThread(PVOID Context)
             if (ProcDead)
                 InterlockedExchange(&Session->ProcessExited, 1);
 
+            /* 保持 FAULTED 状态并唯一终结全部在途与回压 IRP */
             FspRingDrainAndCancelIrps(Session, TRUE);
 
             if (ProcDead)
             {
-                /* 同步停止同卷传统 IOQ，防止非 Ring 通道的挂起 IRP 死等已死进程 */
+                /* 属主进程已终止：同步停止同卷传统 IOQ 并排队嵌入式异步清理立即回收映射与池 */
                 FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(Session->FsvolDeviceObject);
                 FspIoqStop(Ext->Ioq, TRUE);
+                FspRingQueueAsyncCleanup(Session);
             }
-
-            /* 使用预分配嵌入式工作项立即异步回收资源（零动态分配，杜绝泄漏） */
-            FspRingQueueAsyncCleanup(Session);
+            /* 若属主进程仍存活且为 FAULTED：绝不单方面解映射仍在被用户泵访问的用户视图！
+             * 保持 KernelState=FAULTED 唤醒用户泵退出，由显式 FSP_IOCTL_RING_DETACH 或句柄关闭安全解绑。 */
             break;
         }
 
@@ -1238,10 +1267,10 @@ static VOID FspRingKernelPumpThread(PVOID Context)
 
 static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *OutFinalStats)
 {
-    /* 1. 严格停机顺序（要点 4）：先置 DRAINING 并唤醒用户与阻塞内核泵（等待时不持 rundown 引用） */
-    InterlockedExchange(&Session->State, FSP_RING_STATE_DRAINING);
+    /* 1. 严格停机顺序：保留 FAULTED 不被覆盖，仅从 ACTIVE 迁至 DRAINING 并唤醒用户与内核泵 */
+    InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
     if (0 != Session->Header)
-        InterlockedExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING);
+        InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
     FspRingWakeUserIfNeeded(Session, TRUE);
     KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
 
@@ -1332,22 +1361,8 @@ static VOID FspRingDestroySession(FSP_RING_SESSION *Session, FSP_RING_STATS *Out
         Session->OwnerProcess = 0;
     }
 
-    /* 6. 释放非分页池数组与会话对象 */
-    if (0 != Session->Inflight)
-        FspFree(Session->Inflight);
-    if (0 != Session->FreeInflightStack)
-        FspFree(Session->FreeInflightStack);
-    if (0 != Session->FreeSmallStack)
-        FspFree(Session->FreeSmallStack);
-    if (0 != Session->FreeLargeStack)
-        FspFree(Session->FreeLargeStack);
-
-    PDEVICE_OBJECT FsvolDeviceObject = Session->FsvolDeviceObject;
-    FspFree(Session);
-
-    /* 归还 Attach 时获取的 FsvolDeviceObject 引用 */
-    if (0 != FsvolDeviceObject)
-        FspDeviceDereference(FsvolDeviceObject);
+    /* 6. 释放卷持有的 SessionRefCount（待任何排队中的异步清理工作项一并释放后才真正 FspFree） */
+    FspRingSessionRelease(Session);
 }
 
 /* ==================== 卷生命周期钩子 ==================== */
@@ -1368,9 +1383,9 @@ VOID FspRingVolumeStop(PDEVICE_OBJECT FsvolDeviceObject, BOOLEAN CancelIrps)
     FSP_RING_SESSION *Session = FspRingAcquireSessionRef(Ext);
     if (0 != Session)
     {
-        InterlockedExchange(&Session->State, FSP_RING_STATE_DRAINING);
+        InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
         if (0 != Session->Header)
-            InterlockedExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING);
+            InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
         FspRingWakeUserIfNeeded(Session, TRUE);
         KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
         ExReleaseRundownProtection(&Session->PublishRundown);
@@ -1551,6 +1566,7 @@ static NTSTATUS FspRingIoctlAttach(
     RtlZeroMemory(Session, sizeof(*Session));
 
     Session->FsvolDeviceObject = FsvolDeviceObject;
+    Session->SessionRefCount = 1;
     DeviceRefTransferred = TRUE;
     Session->OwnerProcess = PsGetCurrentProcess();
     ObReferenceObject(Session->OwnerProcess);
@@ -1873,12 +1889,15 @@ static NTSTATUS FspRingIoctlDoorbell(
 
     InterlockedIncrement64(&Session->DoorbellCalls);
 
-    /* RINGPOC-04：两阶段优雅停机阶段 1 —— 置 DRAINING 停新发布并唤醒用户泵退出，绝不提前解映射 */
+    /* 两阶段优雅停机阶段 1 —— 置 DRAINING（保留 FAULTED）、同步等待 SqLock 临界区清空新 SQE 发布，再唤醒用户泵 */
     if (0 != (Flags & FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN))
     {
-        InterlockedExchange(&Session->State, FSP_RING_STATE_DRAINING);
+        InterlockedCompareExchange(&Session->State, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
         if (0 != Session->Header)
-            InterlockedExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING);
+            InterlockedCompareExchange(&Session->Header->KernelState, FSP_RING_STATE_DRAINING, FSP_RING_STATE_ACTIVE);
+        /* 同步等待任何已进入 SqLock 准备写 SQE 的发布者退出；此后绝不再有新 SQE 写入 */
+        ExAcquireFastMutex(&Session->SqLock);
+        ExReleaseFastMutex(&Session->SqLock);
         FspRingWakeUserIfNeeded(Session, TRUE);
         KeSetEvent(&Session->KernelInternalEvent, IO_NO_INCREMENT, FALSE);
     }
@@ -1905,12 +1924,12 @@ static NTSTATUS FspRingIoctlDoorbell(
                     FspIopCompleteCanceledIrp(CancelIrp);
                 }
 
-                /* 独占阶段完成：迁至 CANCELED_WAIT_CQE；若期间匹配 CQE 已到达，由本方立即完成唯一归槽 */
+                /* 独占阶段完成：迁至 CANCELED_WAIT_CQE；仅当 CqeReturnedGen 精确等于本代际 gen 时消费归槽（无跨代际竞争） */
                 LONG canceledWaitSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_CANCELED_WAIT_CQE, gen);
                 LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, gen);
                 InterlockedExchange(&Entry->StateAndGen, canceledWaitSg);
                 KeMemoryBarrier();
-                if (0 != InterlockedExchange(&Entry->CqeReturnedDuringCancel, 0))
+                if (InterlockedCompareExchange(&Entry->CqeReturnedGen, 0, (LONG)gen) == (LONG)gen)
                 {
                     if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
                         FspRingReleaseEntryAndSlot(Session, Entry);
