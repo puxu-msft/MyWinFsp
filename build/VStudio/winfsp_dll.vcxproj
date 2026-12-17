@@ -37,6 +37,7 @@
     <ClInclude Include="..\..\inc\fuse\fuse_opt.h" />
     <ClInclude Include="..\..\inc\fuse\winfsp_fuse.h" />
     <ClInclude Include="..\..\inc\winfsp\fsctl.h" />
+    <ClInclude Include="..\..\inc\winfsp\fsp_passthrough.h" />
     <ClInclude Include="..\..\inc\winfsp\fsp_ring.h" />
     <ClInclude Include="..\..\inc\winfsp\launch.h" />
     <ClInclude Include="..\..\inc\winfsp\winfsp.h" />
@@ -72,6 +73,7 @@
     <ClCompile Include="..\..\src\dll\library.c" />
     <ClCompile Include="..\..\src\dll\fs.c" />
     <ClCompile Include="..\..\src\dll\ntstatus.c" />
+    <ClCompile Include="..\..\src\dll\passthrough.c" />
     <ClCompile Include="..\..\src\dll\path.c" />
     <ClCompile Include="..\..\src\dll\ring.c" />
     <ClCompile Include="..\..\src\dll\service.c" />

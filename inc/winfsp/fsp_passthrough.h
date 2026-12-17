@@ -1,0 +1,247 @@
+/**
+ * @file winfsp/fsp_passthrough.h
+ *
+ * [长期有效] FSP-Passthrough v1 实验性内核数据直通 / Extent Map 引擎协议头。
+ * 仅隶属 WinFsp 域内契约；用于已创建卷控制句柄（FileObject->FsContext2）管理底层 Backing
+ * 句柄与文件级有序 Extent 映射，使命中的非缓存读写在内核层直接零拷贝转发至下层设备，
+ * 绕过用户态中转。
+ */
+
+#ifndef WINFSP_FSP_PASSTHROUGH_H_INCLUDED
+#define WINFSP_FSP_PASSTHROUGH_H_INCLUDED
+
+#include <stddef.h>
+#include <devioctl.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(__cplusplus)
+#define FSP_PASSTHROUGH_STATIC_ASSERT(e, m)     static_assert(e, m)
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+#define FSP_PASSTHROUGH_STATIC_ASSERT(e, m)     _Static_assert(e, m)
+#elif defined(C_ASSERT)
+#define FSP_PASSTHROUGH_STATIC_ASSERT(e, m)     C_ASSERT(e)
+#else
+#define FSP_PASSTHROUGH_STATIC_ASSERT(e, m)     static_assert(e, m)
+#endif
+
+/* 协议魔数与版本号 */
+#define FSP_PASSTHROUGH_MAGIC                   0x54505346U /* 'FSPT' (little-endian) */
+#define FSP_PASSTHROUGH_PROTOCOL_VERSION        0x00010000U /* v1.0 */
+
+/*
+ * FSP-Passthrough v1 控制面 IOCTL（独立私有控制码区间 0x880..0x88F，完全避开上游/FSP-Ring 的
+ * 0x800+ASCII [0x820..0x87E] 码段及 0xC00+ Fsext 扩展码段）。
+ * 除 QUERY_CAPS 外，均仅允许在已创建卷的控制句柄（FileObject->FsContext2）且卷拥有进程上下文中调用。
+ */
+#define FSP_IOCTL_PASSTHROUGH_QUERY_CAPS        \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x880U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+#define FSP_IOCTL_PASSTHROUGH_REGISTER_BACKING  \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x881U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+#define FSP_IOCTL_PASSTHROUGH_UNREGISTER_BACKING \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x882U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+#define FSP_IOCTL_PASSTHROUGH_SET_EXTENTS       \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x883U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+#define FSP_IOCTL_PASSTHROUGH_CLEAR_EXTENTS     \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x884U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+#define FSP_IOCTL_PASSTHROUGH_GET_STATS         \
+    ((ULONG)CTL_CODE(0x8000U | ('F' << 8) | 'W', 0x885U, METHOD_BUFFERED, FILE_ANY_ACCESS))
+
+/* 能力标志位 */
+#define FSP_PASSTHROUGH_CAP_DIRECT_READ         0x00000001U
+#define FSP_PASSTHROUGH_CAP_DIRECT_WRITE        0x00000002U
+#define FSP_PASSTHROUGH_CAP_ZERO_COPY_MDL       0x00000004U
+#define FSP_PASSTHROUGH_CAP_ASYNC_COMPLETION    0x00000008U
+#define FSP_PASSTHROUGH_CAP_SELF_LOOP_GUARD     0x00000010U
+#define FSP_PASSTHROUGH_CAP_AUTO_INVALIDATE     0x00000020U
+
+/* 硬配额上限（内核严格校验，杜绝池耗尽与超大输入缓冲攻击） */
+#define FSP_PASSTHROUGH_MAX_BACKINGS_PER_VOLUME 64U
+#define FSP_PASSTHROUGH_MAX_EXTENTS_PER_FILE    1024U
+#define FSP_PASSTHROUGH_MAX_DIRECT_IO_LENGTH    (16U * 1024U * 1024U)
+#define FSP_PASSTHROUGH_BACKING_ID_INVALID      0U
+
+/* REGISTER_BACKING 权限请求位 */
+#define FSP_PASSTHROUGH_ACCESS_READ             0x00000001U
+#define FSP_PASSTHROUGH_ACCESS_WRITE            0x00000002U
+#define FSP_PASSTHROUGH_ACCESS_VALID_MASK       \
+    (FSP_PASSTHROUGH_ACCESS_READ | FSP_PASSTHROUGH_ACCESS_WRITE)
+
+/* Extent 允许的直通方向位 */
+#define FSP_PASSTHROUGH_EXTENT_FLAG_READ        0x00000001U
+#define FSP_PASSTHROUGH_EXTENT_FLAG_WRITE       0x00000002U
+#define FSP_PASSTHROUGH_EXTENT_VALID_FLAGS      \
+    (FSP_PASSTHROUGH_EXTENT_FLAG_READ | FSP_PASSTHROUGH_EXTENT_FLAG_WRITE)
+
+/* SET_EXTENTS 模式标志 */
+#define FSP_PASSTHROUGH_SET_FLAG_REPLACE        0x00000000U
+#define FSP_PASSTHROUGH_SET_FLAG_APPEND         0x00000001U
+#define FSP_PASSTHROUGH_SET_VALID_FLAGS         (FSP_PASSTHROUGH_SET_FLAG_APPEND)
+
+/* CLEAR_EXTENTS 模式标志 */
+#define FSP_PASSTHROUGH_CLEAR_FLAG_FILE         0x00000000U
+#define FSP_PASSTHROUGH_CLEAR_FLAG_ALL_VOLUME   0x00000001U
+#define FSP_PASSTHROUGH_CLEAR_VALID_FLAGS       (FSP_PASSTHROUGH_CLEAR_FLAG_ALL_VOLUME)
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_QUERY_CAPS 输出结构体（32 B）。
+ */
+typedef struct _FSP_PASSTHROUGH_CAPS
+{
+    UINT32 Magic;
+    UINT32 Version;
+    UINT32 Capabilities;
+    UINT32 MaxBackingsPerVolume;
+    UINT32 MaxExtentsPerFile;
+    UINT32 MaxDirectIoLength;
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+} FSP_PASSTHROUGH_CAPS;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_CAPS) == 32,
+    "FSP_PASSTHROUGH_CAPS must be 32 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_CAPS, MaxBackingsPerVolume) == 12,
+    "FSP_PASSTHROUGH_CAPS::MaxBackingsPerVolume offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_CAPS, MaxDirectIoLength) == 20,
+    "FSP_PASSTHROUGH_CAPS::MaxDirectIoLength offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_REGISTER_BACKING 输入结构体（16 B）。
+ * BackingHandle 以固定 64 位传输，由内核按调用者 RequestorMode 与 IoFileObjectType 校验。
+ */
+typedef struct _FSP_PASSTHROUGH_REGISTER_BACKING_IN
+{
+    UINT64 BackingHandle;
+    UINT32 AccessFlags;
+    UINT32 Reserved0;
+} FSP_PASSTHROUGH_REGISTER_BACKING_IN;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_REGISTER_BACKING_IN) == 16,
+    "FSP_PASSTHROUGH_REGISTER_BACKING_IN must be 16 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_REGISTER_BACKING_IN, AccessFlags) == 8,
+    "FSP_PASSTHROUGH_REGISTER_BACKING_IN::AccessFlags offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_REGISTER_BACKING 输出结构体（16 B）。
+ */
+typedef struct _FSP_PASSTHROUGH_REGISTER_BACKING_OUT
+{
+    UINT32 BackingId;
+    UINT32 EffectiveAccessFlags;
+    UINT32 AlignmentRequirement;
+    UINT32 SectorSize;
+} FSP_PASSTHROUGH_REGISTER_BACKING_OUT;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_REGISTER_BACKING_OUT) == 16,
+    "FSP_PASSTHROUGH_REGISTER_BACKING_OUT must be 16 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_REGISTER_BACKING_OUT, SectorSize) == 12,
+    "FSP_PASSTHROUGH_REGISTER_BACKING_OUT::SectorSize offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_UNREGISTER_BACKING 输入结构体（8 B）。
+ */
+typedef struct _FSP_PASSTHROUGH_UNREGISTER_BACKING_IN
+{
+    UINT32 BackingId;
+    UINT32 Reserved0;
+} FSP_PASSTHROUGH_UNREGISTER_BACKING_IN;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_UNREGISTER_BACKING_IN) == 8,
+    "FSP_PASSTHROUGH_UNREGISTER_BACKING_IN must be 8 bytes.");
+
+/**
+ * 单条文件 Extent 映射项（32 B）。
+ * 同一文件内按 FileOffset 严格升序且不重叠，Length > 0。
+ */
+typedef struct _FSP_PASSTHROUGH_EXTENT
+{
+    UINT64 FileOffset;
+    UINT64 Length;
+    UINT32 BackingId;
+    UINT32 Flags;
+    UINT64 PhysOffset;
+} FSP_PASSTHROUGH_EXTENT;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_EXTENT) == 32,
+    "FSP_PASSTHROUGH_EXTENT must be 32 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_EXTENT, Length) == 8,
+    "FSP_PASSTHROUGH_EXTENT::Length offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_EXTENT, BackingId) == 16,
+    "FSP_PASSTHROUGH_EXTENT::BackingId offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_EXTENT, Flags) == 20,
+    "FSP_PASSTHROUGH_EXTENT::Flags offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_EXTENT, PhysOffset) == 24,
+    "FSP_PASSTHROUGH_EXTENT::PhysOffset offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_SET_EXTENTS 输入头（24 B）。
+ * 紧随其后须连续存放 ExtentCount 个 FSP_PASSTHROUGH_EXTENT（总长度 >= 24 + 32 * ExtentCount）。
+ */
+typedef struct _FSP_PASSTHROUGH_SET_EXTENTS_IN
+{
+    UINT64 UserContext;
+    UINT32 Flags;
+    UINT32 ExtentCount;
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+} FSP_PASSTHROUGH_SET_EXTENTS_IN;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_SET_EXTENTS_IN) == 24,
+    "FSP_PASSTHROUGH_SET_EXTENTS_IN must be 24 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_SET_EXTENTS_IN, Flags) == 8,
+    "FSP_PASSTHROUGH_SET_EXTENTS_IN::Flags offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_SET_EXTENTS_IN, ExtentCount) == 12,
+    "FSP_PASSTHROUGH_SET_EXTENTS_IN::ExtentCount offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_CLEAR_EXTENTS 输入结构体（16 B）。
+ */
+typedef struct _FSP_PASSTHROUGH_CLEAR_EXTENTS_IN
+{
+    UINT64 UserContext;
+    UINT32 Flags;
+    UINT32 Reserved0;
+} FSP_PASSTHROUGH_CLEAR_EXTENTS_IN;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_CLEAR_EXTENTS_IN) == 16,
+    "FSP_PASSTHROUGH_CLEAR_EXTENTS_IN must be 16 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_CLEAR_EXTENTS_IN, Flags) == 8,
+    "FSP_PASSTHROUGH_CLEAR_EXTENTS_IN::Flags offset mismatch.");
+
+/**
+ * FSP_IOCTL_PASSTHROUGH_GET_STATS 输出结构体（80 B）。
+ */
+typedef struct _FSP_PASSTHROUGH_STATS
+{
+    UINT64 DirectReads;
+    UINT64 DirectWrites;
+    UINT64 DirectBytesRead;
+    UINT64 DirectBytesWritten;
+    UINT64 FallbackUnmapped;
+    UINT64 FallbackUnaligned;
+    UINT64 FallbackWriteDenied;
+    UINT64 IoErrors;
+    UINT32 BackingCount;
+    UINT32 ExtentsMapped;
+    UINT32 ActiveDirectIrps;
+    UINT32 Reserved0;
+} FSP_PASSTHROUGH_STATS;
+
+FSP_PASSTHROUGH_STATIC_ASSERT(sizeof(FSP_PASSTHROUGH_STATS) == 80,
+    "FSP_PASSTHROUGH_STATS must be 80 bytes.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_STATS, FallbackUnmapped) == 32,
+    "FSP_PASSTHROUGH_STATS::FallbackUnmapped offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_STATS, IoErrors) == 56,
+    "FSP_PASSTHROUGH_STATS::IoErrors offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_STATS, BackingCount) == 64,
+    "FSP_PASSTHROUGH_STATS::BackingCount offset mismatch.");
+FSP_PASSTHROUGH_STATIC_ASSERT(offsetof(FSP_PASSTHROUGH_STATS, ActiveDirectIrps) == 72,
+    "FSP_PASSTHROUGH_STATS::ActiveDirectIrps offset mismatch.");
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* WINFSP_FSP_PASSTHROUGH_H_INCLUDED */

@@ -458,6 +458,11 @@ static NTSTATUS FspFsvolDeviceInit(PDEVICE_OBJECT DeviceObject)
     FsvolDeviceExtension->RingEpochSeq = 0;
     FsvolDeviceExtension->InitDoneRing = 1;
 
+    /* initialize FSP-Passthrough v1 state */
+    Result = FspPassthroughVolumeInit(DeviceObject);
+    if (!NT_SUCCESS(Result))
+        return Result;
+
     return STATUS_SUCCESS;
 }
 
@@ -504,6 +509,10 @@ static VOID FspFsvolDeviceFini(PDEVICE_OBJECT DeviceObject)
     /* delete the security meta cache */
     if (FsvolDeviceExtension->InitDoneSec)
         FspMetaCacheDelete(FsvolDeviceExtension->SecurityCache);
+
+    /* stop and release FSP-Passthrough v1 state before deleting Ioq */
+    if (FsvolDeviceExtension->InitDonePassthrough)
+        FspPassthroughVolumeFini(DeviceObject);
 
     /* detach any lingering FSP-Ring v1 session and free rundown state before deleting Ioq */
     if (FsvolDeviceExtension->InitDoneRing)

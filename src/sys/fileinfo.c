@@ -1243,6 +1243,7 @@ static NTSTATUS FspFsvolSetAllocationInformation(PFILE_OBJECT FileObject,
     {
         FSP_FILE_NODE *FileNode = FileObject->FsContext;
 
+        FspPassthroughInvalidateFileNode(FileNode);
         FspFileNodeSetFileInfo(FileNode, FileObject, &Response->Rsp.SetInformation.FileInfo, TRUE);
 
         /* mark the file object as modified */
@@ -1405,6 +1406,7 @@ static NTSTATUS FspFsvolSetEndOfFileInformation(PFILE_OBJECT FileObject,
     {
         FSP_FILE_NODE *FileNode = FileObject->FsContext;
 
+        FspPassthroughInvalidateFileNode(FileNode);
         FspFileNodeSetFileInfo(FileNode, FileObject, &Response->Rsp.SetInformation.FileInfo, TRUE);
 
         /* mark the file object as modified -- FastFat does this only for Allocation though! */

@@ -458,14 +458,17 @@ static NTSTATUS FspFsvolWriteNonCached(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
         FspFsvolDeviceExtension(FsvolDeviceObject);
     BOOLEAN SharedLock = FALSE;
+    BOOLEAN SharedAllowsFallback = FALSE;
+    BOOLEAN HasPassthroughMap =
+        (0 != ReadPointerAcquire((PVOID volatile *)&FileNode->PassthroughMap));
 
     /*
-     * 安全的非缓存并发覆盖写：仅当卷显式开启 ConcurrentNonCachedWrite 且满足全部前置条件
-     * （非 PagingIo、非追加写、非命名流、无偏移溢出、无活跃缓存/Standby 节、文件信息未过期且
+     * 安全的非缓存并发覆盖写：仅当卷显式开启 ConcurrentNonCachedWrite 或文件启用 FSP-Passthrough
+     * 且满足全部前置条件（非 PagingIo、非追加写、非命名流、无偏移溢出、无活跃缓存/Standby 节且
      * WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行，避免 QD>1 争抢排他锁
      * 掉入 System ExpWorkerThread 串行化；任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
      */
-    if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+    if ((FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite || HasPassthroughMap) &&
         !PagingIo &&
         !WriteToEndOfFile &&
         0 == FileNode->MainFileNode &&
@@ -481,13 +484,17 @@ static NTSTATUS FspFsvolWriteNonCached(
 
         UINT64 FileInfoExp = (UINT64)ReadAcquire64((volatile LONG64 *)&FileNode->FileInfoExpirationTime);
         UINT64 CurFileSize = (UINT64)FileNode->Header.FileSize.QuadPart;
+        BOOLEAN CanConcurrentWrite =
+            FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+            FspExpirationTimeValidEx(FileInfoExp, KeQueryInterruptTime());
         if (0 == FileObject->SectionObjectPointer->DataSectionObject &&
             0 == FileObject->SectionObjectPointer->SharedCacheMap &&
-            FspExpirationTimeValidEx(FileInfoExp, KeQueryInterruptTime()) &&
             CurFileSize <= (UINT64)MAXLONGLONG &&
-            (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize)
+            (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize &&
+            (CanConcurrentWrite || HasPassthroughMap))
         {
             SharedLock = TRUE;
+            SharedAllowsFallback = CanConcurrentWrite;
         }
         else
         {
@@ -552,6 +559,23 @@ acquire_exclusive:
         {
             FspFileNodeRelease(FileNode, Full);
             return Result;
+        }
+    }
+
+    /* FSP-Passthrough v1 非缓存覆盖写内核零中转直通快路径 */
+    if (!PagingIo && !WriteToEndOfFile && 0 == FileNode->MainFileNode &&
+        0 == FileObject->SectionObjectPointer->DataSectionObject &&
+        0 == FileObject->SectionObjectPointer->SharedCacheMap)
+    {
+        if (FspPassthroughTryDirectWrite(
+            FsvolDeviceObject, FileNode, FileObject, Irp, WriteOffset, WriteLength, &Result))
+            return Result;
+
+        if (SharedLock && !SharedAllowsFallback)
+        {
+            FspFileNodeRelease(FileNode, Full);
+            SharedLock = FALSE;
+            goto acquire_exclusive;
         }
     }
 

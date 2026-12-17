@@ -434,6 +434,9 @@ VOID FspVolumeDelete(
     ULONG FileNodeCount, Index;
     NTSTATUS Result;
 
+    /* stop and drain FSP-Passthrough v1 before tearing down volume */
+    FspPassthroughVolumeStop(FsvolDeviceObject);
+
     /* detach and cancel any active FSP-Ring v1 session */
     FspRingVolumeDetach(FsvolDeviceObject, TRUE);
 
@@ -1353,6 +1356,8 @@ NTSTATUS FspVolumeStop(
      * - Finally the file system process issues an FSP_FSCTL_STOP control code
      * which stops the (already stopped) IOQ and cancels all IRP's.
      */
+    if (FSP_FSCTL_STOP == IrpSp->Parameters.FileSystemControl.FsControlCode)
+        FspPassthroughVolumeStop(FsvolDeviceObject);
     FspRingVolumeStop(FsvolDeviceObject,
         FSP_FSCTL_STOP == IrpSp->Parameters.FileSystemControl.FsControlCode);
     FspIoqStop(FsvolDeviceExtension->Ioq,

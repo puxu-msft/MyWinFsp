@@ -308,6 +308,14 @@ static NTSTATUS FspFsctlDeviceControl(
     case FSP_IOCTL_RING_DETACH:
         Result = FspRingDeviceControl(FsctlDeviceObject, Irp, IrpSp);
         break;
+    case FSP_IOCTL_PASSTHROUGH_QUERY_CAPS:
+    case FSP_IOCTL_PASSTHROUGH_REGISTER_BACKING:
+    case FSP_IOCTL_PASSTHROUGH_UNREGISTER_BACKING:
+    case FSP_IOCTL_PASSTHROUGH_SET_EXTENTS:
+    case FSP_IOCTL_PASSTHROUGH_CLEAR_EXTENTS:
+    case FSP_IOCTL_PASSTHROUGH_GET_STATS:
+        Result = FspPassthroughDeviceControl(FsctlDeviceObject, Irp, IrpSp);
+        break;
     }
 
     return Result;

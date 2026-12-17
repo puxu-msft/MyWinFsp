@@ -490,6 +490,12 @@ static NTSTATUS FspFsvolReadNonCached(
             ReadLength = (ULONG)(FileInfo.FileSize - ReadOffset.QuadPart);
     }
 
+    /* FSP-Passthrough v1 非缓存读内核零中转直通快路径 */
+    if (!PagingIo && 0 == FileNode->MainFileNode &&
+        FspPassthroughTryDirectRead(
+            FsvolDeviceObject, FileNode, FileObject, Irp, ReadOffset, ReadLength, &Result))
+        return Result;
+
     Request = FspIrpRequest(Irp);
     if (0 == Request)
     {
