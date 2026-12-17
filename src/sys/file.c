@@ -374,6 +374,9 @@ VOID FspFileNodeDelete(FSP_FILE_NODE *FileNode)
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
         FspFsvolDeviceExtension(FileNode->FsvolDeviceObject);
 
+    /* 兜底清理任何残留的 FSP-Passthrough Extent 映射 */
+    FspPassthroughInvalidateFileNode(FileNode);
+
     if (0 != FileNode->MainFileNode)
         FspFileNodeDereference(FileNode->MainFileNode);
 
@@ -1040,6 +1043,9 @@ VOID FspFileNodeCleanupComplete(FSP_FILE_NODE *FileNode, PFILE_OBJECT FileObject
 
     CcUninitializeCacheMap(FileObject, PTruncateSize, 0);
 
+    if (SingleHandle || Delete)
+        FspPassthroughInvalidateFileNode(FileNode);
+
     if (DeletedFromContextTable)
         FspFileNodeDereference(FileNode);
 }
@@ -1094,7 +1100,8 @@ VOID FspFileNodeClose(FSP_FILE_NODE *FileNode,
     }
 
     ASSERT(0 < FileNode->ActiveCount);
-    if (0 == --FileNode->ActiveCount)
+    BOOLEAN BecameInactive = (0 == --FileNode->ActiveCount);
+    if (BecameInactive)
     {
         ASSERT(0 == FileNode->OpenCount);
         ASSERT(0 == FileNode->HandleCount);
@@ -1103,6 +1110,9 @@ VOID FspFileNodeClose(FSP_FILE_NODE *FileNode,
     }
 
     FspFsvolDeviceUnlockContextTable(FsvolDeviceObject);
+
+    if (BecameInactive)
+        FspPassthroughInvalidateFileNode(FileNode);
 
     if (DeletedFromContextTable)
         FspFileNodeDereference(FileNode);
@@ -1890,10 +1900,16 @@ VOID FspFileNodeSetFileInfo(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
         FsvolDeviceExtension->VolumeParams.SectorsPerAllocationUnit;
     AllocationSize = (AllocationSize + AllocationUnit - 1) / AllocationUnit * AllocationUnit;
 
+    BOOLEAN SizeChanged =
+        (UINT64)FileNode->Header.AllocationSize.QuadPart != AllocationSize ||
+        (UINT64)FileNode->Header.FileSize.QuadPart != FileInfo->FileSize;
+
+    if (SizeChanged)
+        FspPassthroughInvalidateFileNode(FileNode);
+
     if (TruncateOnClose)
     {
-        if ((UINT64)FileNode->Header.AllocationSize.QuadPart != AllocationSize ||
-            (UINT64)FileNode->Header.FileSize.QuadPart != FileInfo->FileSize)
+        if (SizeChanged)
             FileNode->TruncateOnClose = TRUE;
 
         FileNode->Header.AllocationSize.QuadPart = AllocationSize;

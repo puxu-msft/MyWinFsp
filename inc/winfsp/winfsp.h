@@ -43,6 +43,7 @@
 
 #include <winfsp/fsctl.h>
 #include <winfsp/fsp_ring.h>
+#include <winfsp/fsp_passthrough.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -2285,6 +2286,34 @@ FSP_API NTSTATUS FspFileSystemInvalidateFileCache(
 FSP_API NTSTATUS FspFileSystemGetVolDiagSnapshot(
     FSP_FILE_SYSTEM *FileSystem,
     FSP_VOL_DIAG_SNAPSHOT *Snapshot);
+
+/*
+ * FSP-Passthrough v1 实验性内核数据直通 / Extent Map 用户态控制 API
+ */
+FSP_API NTSTATUS FspPassthroughQueryCaps(
+    HANDLE VolumeHandle,
+    FSP_PASSTHROUGH_CAPS *Caps);
+FSP_API NTSTATUS FspPassthroughRegisterBacking(
+    HANDLE VolumeHandle,
+    HANDLE BackingHandle,
+    UINT32 AccessFlags,
+    FSP_PASSTHROUGH_REGISTER_BACKING_OUT *Out);
+FSP_API NTSTATUS FspPassthroughUnregisterBacking(
+    HANDLE VolumeHandle,
+    UINT32 BackingId);
+FSP_API NTSTATUS FspPassthroughSetExtents(
+    HANDLE VolumeHandle,
+    UINT64 UserContext,
+    UINT32 Flags,
+    const FSP_PASSTHROUGH_EXTENT *Extents,
+    UINT32 ExtentCount);
+FSP_API NTSTATUS FspPassthroughClearExtents(
+    HANDLE VolumeHandle,
+    UINT64 UserContext,
+    UINT32 Flags);
+FSP_API NTSTATUS FspPassthroughGetStats(
+    HANDLE VolumeHandle,
+    FSP_PASSTHROUGH_STATS *Stats);
 
 /*
  * Delay load

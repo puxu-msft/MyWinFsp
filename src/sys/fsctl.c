@@ -930,7 +930,10 @@ static NTSTATUS FspFsvolFileSystemControlDuplicateExtents(
     if (0 != SecondNode)
         FspFsctlAcquireNodeFullRaw(SecondNode);
 
-    /* 在源/目标均受排他锁保护下先刷源脏页并刷逐目标覆盖区间，防数据陈旧 */
+    /* 在源/目标均受排他锁保护下先刷源脏页并刷逐目标覆盖区间，并同步失效源/目标双端 Passthrough 映射（防 COW 绕过） */
+    FspPassthroughInvalidateFileNode(SrcFileNode);
+    if (!SameNode)
+        FspPassthroughInvalidateFileNode(DstFileNode);
     PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
     IoSetTopLevelIrp(0);
     Result = FspFsctlFlushRangeChunks(SrcFileNode, (UINT64)SourceOffset, (UINT64)ByteCount, FALSE);
@@ -1001,6 +1004,8 @@ static NTSTATUS FspFsvolFileSystemControlDuplicateExtentsComplete(
     UINT64 TargetOffset = Payload->TargetFileOffset;
     UINT64 ByteCount = Payload->ByteCount;
 
+    FspPassthroughInvalidateFileNode(DstFileNode);
+
     if (sizeof(FSP_FSCTL_FILE_INFO) == Response->Rsp.FileSystemControl.Buffer.Size &&
         Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset + sizeof(FSP_FSCTL_FILE_INFO) <=
             (PUINT8)Response + Response->Size)
@@ -1017,9 +1022,13 @@ static NTSTATUS FspFsvolFileSystemControlDuplicateExtentsComplete(
     if (!FlagOn(DstFileObject->Flags, FO_FILE_MODIFIED))
         InterlockedOr((volatile LONG *)&DstFileObject->Flags, FO_FILE_MODIFIED);
 
-    /* 先释放以 Request 为属主的双节点锁，再按需在当前线程属主下执行缓存失效，彻底杜绝 Cc 回调递归锁死锁 */
+    /* 先在持双节点排他 Full 锁期间同步失效源/目标双端 Passthrough 映射，再释放锁 */
     FSP_FILE_NODE *FirstNode = FspIopRequestContext(Request, RequestFileNode);
     FSP_FILE_NODE *SecondNode = FspIopRequestContext(Request, RequestSrcFileNode);
+    if (0 != FirstNode)
+        FspPassthroughInvalidateFileNode(FirstNode);
+    if (0 != SecondNode)
+        FspPassthroughInvalidateFileNode(SecondNode);
     FspIopRequestContext(Request, RequestFileNode) = 0;
     FspIopRequestContext(Request, RequestSrcFileNode) = 0;
     if (0 != SecondNode)
@@ -1174,6 +1183,9 @@ static NTSTATUS FspFsvolFileSystemControlSetZeroData(
 
     FspFileNodeAcquireExclusive(FileNode, Full);
 
+    /* 打洞/清零必然使物理 Extent 映射陈旧：在排他锁下同步失效 Passthrough 映射 */
+    FspPassthroughInvalidateFileNode(FileNode);
+
     NTSTATUS Result = FspFsctlFlushRangeChunks(FileNode, (UINT64)ZeroInfo->FileOffset.QuadPart, ZeroLen, TRUE);
     if (!NT_SUCCESS(Result))
     {
@@ -1216,6 +1228,8 @@ static NTSTATUS FspFsvolFileSystemControlSetZeroDataComplete(
     PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT FileObject = IrpSp->FileObject;
     FSP_FILE_NODE *FileNode = FileObject->FsContext;
+
+    FspPassthroughInvalidateFileNode(FileNode);
 
     if (sizeof(FSP_FSCTL_FILE_INFO) == Response->Rsp.FileSystemControl.Buffer.Size &&
         Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset + sizeof(FSP_FSCTL_FILE_INFO) <=
@@ -1303,6 +1317,21 @@ static NTSTATUS FspFsvolFileSystemControlQueryAllocatedRanges(
     if (MaxOut > FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX)
         MaxOut = FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX;
     MaxOut = (MaxOut / sizeof(FILE_ALLOCATED_RANGE_BUFFER)) * sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+
+    if (0 != FileObject->SectionObjectPointer->DataSectionObject ||
+        0 != FileObject->SectionObjectPointer->SharedCacheMap)
+    {
+        /* 与 NTFS 语义一致：查询已分配区间前先刷脏页，确保尚未被 Lazy Writer 落盘的缓存写对用户态可见 */
+        FspFileNodeAcquireExclusive(FileNode, Full);
+        PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
+        IoSetTopLevelIrp(0);
+        NTSTATUS FlushStatus = FspFsctlFlushRangeChunks(
+            FileNode, (UINT64)QueryRange.FileOffset.QuadPart, (UINT64)QueryRange.Length.QuadPart, FALSE);
+        IoSetTopLevelIrp(SavedTopLevelIrp);
+        FspFileNodeRelease(FileNode, Full);
+        if (!NT_SUCCESS(FlushStatus))
+            return FlushStatus;
+    }
 
     FspFileNodeAcquireShared(FileNode, Full);
 
@@ -1523,6 +1552,10 @@ static VOID FspFsvolFileSystemControlRequestFini(FSP_FSCTL_TRANSACT_REQ *Request
 
     if (1 == LockMode)
     {
+        if (0 != FirstNode)
+            FspPassthroughInvalidateFileNode(FirstNode);
+        if (0 != SecondNode)
+            FspPassthroughInvalidateFileNode(SecondNode);
         if (0 != SecondNode)
             FspFsctlReleaseNodeFullOwnerRaw(SecondNode, Request);
         if (0 != FirstNode)
@@ -1532,6 +1565,8 @@ static VOID FspFsvolFileSystemControlRequestFini(FSP_FSCTL_TRANSACT_REQ *Request
     }
     else if (0 != FirstNode)
     {
+        if (FSCTL_SET_ZERO_DATA == Request->Req.FileSystemControl.FsControlCode)
+            FspPassthroughInvalidateFileNode(FirstNode);
         FspFileNodeReleaseOwner(FirstNode, Full, Request);
     }
 }

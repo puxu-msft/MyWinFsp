@@ -263,14 +263,11 @@ static NTSTATUS FspFsvolReadCached(
     /* initialize cache if not already initialized! */
     if (0 == FileObject->PrivateCacheMap)
     {
-        FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
-            FspFsvolDeviceExtension(FsvolDeviceObject);
-        if (FspFileNodeAllowsConcurrentNonCachedWrite(FsvolDeviceExtension, FileNode) &&
-            0 == FileObject->SectionObjectPointer->SharedCacheMap)
+        if (0 == FileObject->SectionObjectPointer->SharedCacheMap)
         {
             /*
-             * 首次建立缓存映射时与在途并发非缓存覆盖写互斥：先升级为排他 Full 锁等待所有
-             * 共享覆盖写完成并重检文件大小，再建立 CacheMap 后退回共享 Main 锁继续读路径。
+             * 首次从无缓存冷建立 SharedCacheMap 时统一升级为排他 Full 锁，彻底与在途并发非缓存覆盖写
+             * 及随时可能新装 PassthroughMap 的直通写互斥（稳态已缓存读永不进入此分支，零热路径开销）。
              */
             FspFileNodeRelease(FileNode, Main);
             if (!CanWait)
@@ -303,6 +300,17 @@ static NTSTATUS FspFsvolReadCached(
             }
             FspFileNodeRelease(FileNode, Full);
             FspFileNodeAcquireShared(FileNode, Main);
+
+            /* 降级重获 Main 共享锁后复检 FileSize 与 ReadLength，防间隙内并发截断导致越过 EOF 传入 CcCopyRead */
+            FspFileNodeGetFileInfo(FileNode, &FileInfo);
+            if ((UINT64)ReadOffset.QuadPart >= FileInfo.FileSize)
+            {
+                FspFileNodeRelease(FileNode, Main);
+                return STATUS_END_OF_FILE;
+            }
+            ReadLength = IrpSp->Parameters.Read.Length;
+            if ((UINT64)ReadLength > FileInfo.FileSize - ReadOffset.QuadPart)
+                ReadLength = (ULONG)(FileInfo.FileSize - ReadOffset.QuadPart);
         }
         else
         {
@@ -501,6 +509,12 @@ static NTSTATUS FspFsvolReadNonCached(
         if ((UINT64)ReadLength > FileInfo.FileSize - ReadOffset.QuadPart)
             ReadLength = (ULONG)(FileInfo.FileSize - ReadOffset.QuadPart);
     }
+
+    /* FSP-Passthrough v1 非缓存读内核零中转直通快路径 */
+    if (!PagingIo && 0 == FileNode->MainFileNode &&
+        FspPassthroughTryDirectRead(
+            FsvolDeviceObject, FileNode, FileObject, Irp, ReadOffset, ReadLength, &Result))
+        return Result;
 
     Request = FspIrpRequest(Irp);
     if (0 == Request)

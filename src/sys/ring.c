@@ -1969,8 +1969,8 @@ static VOID FspRingCompleteQueryDirIrp(
         (PUINT8)Session->KernelViewBase + Entry->DataOffset + FSP_RING_AUX_OUTPUT_OFFSET,
         Bytes);
 
+    /* Snapshot 生命周期移交至 FspFsvolQueryDirectoryCompleteRing 统一释放（兼容同步、翻页重投递与异步 WorkItem） */
     FspFsvolQueryDirectoryCompleteRing(Irp, STATUS_SUCCESS, Snapshot, Bytes);
-    FspFree(Snapshot);
 }
 
 /* 短自旋锁批量弹出 CQ 快照至内核栈，释锁后在 PASSIVE_LEVEL 完成全部 IRP（支持跨队列真异步乱序完成） */
@@ -2157,8 +2157,9 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                 IoSetTopLevelIrp(SavedTopLevelIrp);
             }
 
+            UINT32 ReturnedSlotOwnerQ = Entry->DataSlotOwnerQueue;
             FspRingReleaseEntryAndSlot(Session, OwnerQueue, Entry);
-            PreferredWakeQueue = OwnerQueue->QueueId;
+            PreferredWakeQueue = (ReturnedSlotOwnerQ < Session->QueueCount) ? ReturnedSlotOwnerQ : OwnerQueue->QueueId;
         }
 
         if (!MoreAvailable || 0 != ReadAcquire(&Session->Faulted))
@@ -3612,7 +3613,27 @@ static NTSTATUS FspRingIoctlInvalidateFileCache(
 
         Out.MatchedFiles++;
 
-        FspFileNodeAcquireExclusive(FileNode, Full);
+        /* 有界尝试获取排他 Full 锁，防止用户态在同文件回调内错误重入导致永久内核死锁 */
+        BOOLEAN Locked = FspFileNodeTryAcquireExclusive(FileNode, Full);
+        if (!Locked)
+        {
+            LARGE_INTEGER ShortDelay;
+            ShortDelay.QuadPart = -10000LL; /* 1 ms */
+            for (ULONG Try = 0; Try < 500U && !Locked; Try++)
+            {
+                if (PsIsThreadTerminating(PsGetCurrentThread()))
+                    break;
+                KeDelayExecutionThread(KernelMode, FALSE, &ShortDelay);
+                Locked = FspFileNodeTryAcquireExclusive(FileNode, Full);
+            }
+            if (!Locked)
+            {
+                IoSetTopLevelIrp(SavedTopLevelIrp);
+                FspFileNodeDeleteList(FileNodes, FileNodeCount);
+                Irp->IoStatus.Information = 0;
+                return STATUS_DEVICE_BUSY;
+            }
+        }
 
         if (0 != (In.Flags & FSP_INVALIDATE_FILE_INFO))
             FspFileNodeInvalidateFileInfo(FileNode);
@@ -3626,6 +3647,9 @@ static NTSTATUS FspRingIoctlInvalidateFileCache(
             BOOLEAN DoPurge = 0 != (In.Flags & FSP_INVALIDATE_DATA_PURGE);
             BOOLEAN DidFlushOrPurge = FALSE;
             NTSTATUS FlushStatus = STATUS_SUCCESS;
+
+            if (DoPurge)
+                FspPassthroughInvalidateFileNode(FileNode);
 
             if (0 != FileNode->NonPaged->SectionObjectPointers.DataSectionObject ||
                 0 != FileNode->NonPaged->SectionObjectPointers.SharedCacheMap)

@@ -1575,7 +1575,8 @@ static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,
             if (0 != SqeInfo.CallerPid)
             {
                 InterlockedIncrement64(&Memfs->SqeCallerPidNonZero);
-                InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)SqeInfo.CallerPid);
+                if (0 == (SqeInfo.Flags & FSP_RING_SQE_FLAG_PAGING_IO))
+                    InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)SqeInfo.CallerPid);
             }
             if (0 != SqeInfo.IoPriorityHint)
             {
@@ -2381,6 +2382,8 @@ static NTSTATUS GetStreamInfo(FSP_FILE_SYSTEM *FileSystem,
     CTL_CODE(0x8000 + 'M', 'D', METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define MEMFS_IOCTL_GET_SQE_AUDIT       \
     CTL_CODE(0x8000 + 'M', 'S', METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define MEMFS_IOCTL_GET_USER_CONTEXT    \
+    CTL_CODE(0x8000 + 'M', 'U', METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct _MEMFS_SQE_AUDIT_OUT
 {
@@ -2422,6 +2425,16 @@ static NTSTATUS Control(FSP_FILE_SYSTEM *FileSystem,
     }
 
 #if !defined(MEMFS_NO_RING)
+    if (MEMFS_IOCTL_GET_USER_CONTEXT == ControlCode)
+    {
+        if (OutputBufferLength < sizeof(UINT64))
+            return STATUS_BUFFER_TOO_SMALL;
+        UINT64 Uc = (UINT64)(UINT_PTR)FileNode;
+        memcpy(OutputBuffer, &Uc, sizeof(Uc));
+        *PBytesTransferred = sizeof(Uc);
+        return STATUS_SUCCESS;
+    }
+
     if (MEMFS_IOCTL_INVALIDATE_SELF == ControlCode)
     {
         if (InputBufferLength < sizeof(FSP_INVALIDATE_FILE_CACHE_IN) ||

@@ -1018,58 +1018,40 @@ NTSTATUS FspFsvolDirectoryControlComplete(
         IrpSp->FileObject);
 }
 
-/* [长期有效] FSP-Ring v2 QueryDirectory 零双读完成入口：使用调用方已单次快照至内核私有缓冲的 KernelDirBuf */
-NTSTATUS FspFsvolQueryDirectoryCompleteRing(
+typedef struct
+{
+    PIRP Irp;
+    PVOID KernelDirBuf;
+    ULONG BytesTransferred;
+    ULONG ChangeNumber;
+    PIO_WORKITEM WorkItem;
+} FSP_RING_QDIR_RETRY_CTX;
+
+static NTSTATUS FspFsvolQueryDirectoryCompleteRingLocked(
     PIRP Irp,
-    NTSTATUS Status,
+    PIO_STACK_LOCATION IrpSp,
+    FSP_FSCTL_TRANSACT_REQ *Request,
+    FSP_FILE_NODE *FileNode,
+    FSP_FILE_DESC *FileDesc,
+    ULONG ChangeNumber,
     PVOID KernelDirBuf,
     ULONG BytesTransferred)
 {
-    FSP_ENTER_IOC(PAGED_CODE());
+    PAGED_CODE();
 
-    if (!NT_SUCCESS(Status))
-    {
-        Irp->IoStatus.Information = 0;
-        Result = Status;
-        FSP_RETURN();
-    }
-
-    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
-    if (BytesTransferred > Request->Req.QueryDirectory.Length)
-        FSP_RETURN(Result = STATUS_INTERNAL_ERROR);
-
-    PFILE_OBJECT FileObject = IrpSp->FileObject;
-    FSP_FILE_NODE *FileNode = FileObject->FsContext;
-    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
     BOOLEAN ReturnSingleEntry = BooleanFlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY);
     FILE_INFORMATION_CLASS FileInformationClass = IrpSp->Parameters.QueryDirectory.FileInformationClass;
     PVOID Buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
     ULONG Length = IrpSp->Parameters.QueryDirectory.Length;
     PVOID DirInfoBuffer;
     ULONG DirInfoSize;
-
-    ASSERT(FileNode == FileDesc->FileNode);
+    NTSTATUS Result;
 
     if (0 == Buffer)
-        FSP_RETURN(Result = STATUS_INSUFFICIENT_RESOURCES);
-
-    if (0 == BytesTransferred)
     {
-        Result = !FileDesc->DirectoryHasSuchFile ?
-            STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
-        FSP_RETURN();
+        FspFileNodeRelease(FileNode, Full);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
-
-    ULONG ChangeNumber = 0;
-    if (0 != FspIopRequestContext(Request, RequestFileNode))
-    {
-        ChangeNumber = FspFileNodeDirInfoChangeNumber(FileNode);
-        FspIopRequestContext(Request, RequestFileNode) = 0;
-        FspFileNodeReleaseOwner(FileNode, Full, Request);
-    }
-
-    /* Ring 门铃线程不持任何 FileNode 锁且处于 PASSIVE_LEVEL，可直接排他获取并处理 */
-    FspFileNodeAcquireExclusive(FileNode, Full);
 
     if (0 == Request->Req.QueryDirectory.Pattern.Size &&
         0 == Request->Req.QueryDirectory.Marker.Size &&
@@ -1130,6 +1112,136 @@ NTSTATUS FspFsvolQueryDirectoryCompleteRing(
         FspFileNodeRelease(FileNode, Full);
         Irp->IoStatus.Information = Length;
     }
+
+    return Result;
+}
+
+static VOID FspFsvolQueryDirectoryCompleteRingWork(
+    PDEVICE_OBJECT DeviceObject,
+    PVOID Context)
+{
+    PAGED_CODE();
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    FSP_RING_QDIR_RETRY_CTX *RetryCtx = (FSP_RING_QDIR_RETRY_CTX *)Context;
+    PIRP Irp = RetryCtx->Irp;
+    PVOID KernelDirBuf = RetryCtx->KernelDirBuf;
+    ULONG BytesTransferred = RetryCtx->BytesTransferred;
+    ULONG ChangeNumber = RetryCtx->ChangeNumber;
+    PIO_WORKITEM WorkItem = RetryCtx->WorkItem;
+
+    FspFree(RetryCtx);
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+
+    FsRtlEnterFileSystem();
+    IoSetTopLevelIrp(Irp);
+
+    FspFileNodeAcquireExclusive(FileNode, Full);
+    NTSTATUS Result = FspFsvolQueryDirectoryCompleteRingLocked(
+        Irp, IrpSp, Request, FileNode, FileDesc, ChangeNumber, KernelDirBuf, BytesTransferred);
+
+    FspFree(KernelDirBuf);
+
+    if (STATUS_PENDING != Result)
+        FspIopCompleteIrp(Irp, Result);
+
+    IoSetTopLevelIrp(0);
+    FsRtlExitFileSystem();
+
+    IoFreeWorkItem(WorkItem);
+}
+
+/* [长期有效] FSP-Ring v2 QueryDirectory 零双读完成入口：接管调用方单次快照缓冲 KernelDirBuf 的生命周期并负责释放 */
+NTSTATUS FspFsvolQueryDirectoryCompleteRing(
+    PIRP Irp,
+    NTSTATUS Status,
+    PVOID KernelDirBuf,
+    ULONG BytesTransferred)
+{
+    FSP_ENTER_IOC(PAGED_CODE());
+
+    if (!NT_SUCCESS(Status))
+    {
+        if (0 != KernelDirBuf)
+            FspFree(KernelDirBuf);
+        Irp->IoStatus.Information = 0;
+        Result = Status;
+        FSP_RETURN();
+    }
+
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+    if (BytesTransferred > Request->Req.QueryDirectory.Length)
+    {
+        if (0 != KernelDirBuf)
+            FspFree(KernelDirBuf);
+        FSP_RETURN(Result = STATUS_INTERNAL_ERROR);
+    }
+
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+
+    ASSERT(FileNode == FileDesc->FileNode);
+
+    if (0 == BytesTransferred)
+    {
+        if (0 != KernelDirBuf)
+            FspFree(KernelDirBuf);
+        Result = !FileDesc->DirectoryHasSuchFile ?
+            STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+        FSP_RETURN();
+    }
+
+    ULONG ChangeNumber = 0;
+    if (0 != FspIopRequestContext(Request, RequestFileNode))
+    {
+        ChangeNumber = FspFileNodeDirInfoChangeNumber(FileNode);
+        FspIopRequestContext(Request, RequestFileNode) = 0;
+        FspFileNodeReleaseOwner(FileNode, Full, Request);
+    }
+
+    /* 绝不在 Ring 工作线程阻塞等待 FileNode 排他锁（防并发 QueryDirectory 耗尽全部 Ring 工作线程死锁）：
+     * 无争抢时 TryAcquireExclusive 零开销内联完成；遇争抢则移交 System IO_WORKITEM 异步完成。 */
+    if (!FspFileNodeTryAcquireExclusive(FileNode, Full))
+    {
+        FSP_RING_QDIR_RETRY_CTX *RetryCtx =
+            (FSP_RING_QDIR_RETRY_CTX *)FspAllocNonPaged(sizeof(*RetryCtx));
+        if (0 == RetryCtx)
+        {
+            if (0 != KernelDirBuf)
+                FspFree(KernelDirBuf);
+            FSP_RETURN(Result = STATUS_INSUFFICIENT_RESOURCES);
+        }
+
+        PIO_WORKITEM WorkItem = IoAllocateWorkItem(IrpSp->DeviceObject);
+        if (0 == WorkItem)
+        {
+            FspFree(RetryCtx);
+            if (0 != KernelDirBuf)
+                FspFree(KernelDirBuf);
+            FSP_RETURN(Result = STATUS_INSUFFICIENT_RESOURCES);
+        }
+
+        RetryCtx->Irp = Irp;
+        RetryCtx->KernelDirBuf = KernelDirBuf;
+        RetryCtx->BytesTransferred = BytesTransferred;
+        RetryCtx->ChangeNumber = ChangeNumber;
+        RetryCtx->WorkItem = WorkItem;
+
+        IoQueueWorkItem(WorkItem, FspFsvolQueryDirectoryCompleteRingWork, DelayedWorkQueue, RetryCtx);
+        FSP_RETURN(Result = STATUS_PENDING);
+    }
+
+    Result = FspFsvolQueryDirectoryCompleteRingLocked(
+        Irp, IrpSp, Request, FileNode, FileDesc, ChangeNumber, KernelDirBuf, BytesTransferred);
+
+    if (0 != KernelDirBuf)
+        FspFree(KernelDirBuf);
 
     FSP_LEAVE_IOC("RingQueryDir FileObject=%p",
         IrpSp->FileObject);

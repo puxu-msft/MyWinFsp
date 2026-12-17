@@ -32,6 +32,7 @@
 #include <wdmsec.h>
 #include <winfsp/fsctl.h>
 #include <winfsp/fsp_ring.h>
+#include <winfsp/fsp_passthrough.h>
 #include <winfsp/fsext.h>
 
 #include <shared/ku/config.h>
@@ -1221,7 +1222,7 @@ typedef struct
     FSP_DEVICE_EXTENSION Base;
     UINT32 InitDoneFsvrt:1, InitDoneIoq:1, InitDoneSec:1, InitDoneDir:1, InitDoneStrm:1, InitDoneEa:1,
         InitDoneCtxTab:1, InitDoneTimer:1, InitDoneInfo:1, InitDoneNotify:1, InitDoneStat:1,
-        InitDoneRing:1, InitDoneFsext:1;
+        InitDoneRing:1, InitDonePassthrough:1, InitDoneFsext:1;
     PDEVICE_OBJECT FsctlDeviceObject;
     PDEVICE_OBJECT FsvrtDeviceObject;
     PDEVICE_OBJECT FsvolDeviceObject;
@@ -1280,6 +1281,8 @@ typedef struct
     volatile LONG64 DiagZeroMdlWriteFallbacks;
     volatile LONG64 DiagInvalidatedFiles;
     volatile LONG64 DiagFsctlForwarded;
+    /* FSP-Passthrough v1 卷级状态 */
+    struct _FSP_PASSTHROUGH_VOLUME *Passthrough;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;
 
@@ -1739,6 +1742,11 @@ typedef struct
     UINT64 DirInfo;
     UINT64 StreamInfo;
     UINT64 Ea;
+    /* FSP-Passthrough v1 非分页字段（允许在 MapSwapLock DISPATCH_LEVEL 下安全访问，杜绝分页缺页） */
+    struct _FSP_PASSTHROUGH_MAP * volatile PassthroughMap;
+    UINT64 PassthroughGen;
+    LIST_ENTRY PassthroughListEntry;
+    BOOLEAN PassthroughOnList;
 } FSP_FILE_NODE_NONPAGED;
 typedef struct FSP_FILE_NODE
 {
@@ -1801,6 +1809,32 @@ typedef struct FSP_FILE_NODE
     struct FSP_FILE_NODE *MainFileNode;
     WCHAR FileNameBuf[];
 } FSP_FILE_NODE;
+
+/* FSP-Passthrough v1 内核接口 */
+NTSTATUS FspPassthroughVolumeInit(PDEVICE_OBJECT FsvolDeviceObject);
+VOID FspPassthroughVolumeStop(PDEVICE_OBJECT FsvolDeviceObject);
+VOID FspPassthroughVolumeFini(PDEVICE_OBJECT FsvolDeviceObject);
+VOID FspPassthroughInvalidateFileNode(FSP_FILE_NODE *FileNode);
+BOOLEAN FspPassthroughTryDirectRead(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    FSP_FILE_NODE *FileNode,
+    PFILE_OBJECT FileObject,
+    PIRP Irp,
+    LARGE_INTEGER ReadOffset,
+    ULONG ReadLength,
+    NTSTATUS *PResult);
+BOOLEAN FspPassthroughTryDirectWrite(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    FSP_FILE_NODE *FileNode,
+    PFILE_OBJECT FileObject,
+    PIRP Irp,
+    LARGE_INTEGER WriteOffset,
+    ULONG WriteLength,
+    NTSTATUS *PResult);
+NTSTATUS FspPassthroughDeviceControl(
+    PDEVICE_OBJECT FsctlDeviceObject,
+    PIRP Irp,
+    PIO_STACK_LOCATION IrpSp);
 typedef struct
 {
     FSP_FILE_NODE *FileNode;

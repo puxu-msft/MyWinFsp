@@ -468,16 +468,29 @@ static NTSTATUS FspFsvolWriteNonCached(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
         FspFsvolDeviceExtension(FsvolDeviceObject);
 
+    /* 单文件只读快照策略在重投递与直通写前再次强制拦截 */
+    UINT32 FilePolicySnap = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+    if (!PagingIo && FlagOn(FilePolicySnap, FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    BOOLEAN HasPassthroughMap =
+        (0 != FileNode->NonPaged &&
+         0 != ReadPointerAcquire((PVOID volatile *)&FileNode->NonPaged->PassthroughMap));
+
     /*
      * [长期有效] FSP-Ring v2 免 MDL 安全直拷前置判断：
-     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、长度 <= 1 MiB 且 Ring 活跃时，
-     * 延迟 FspLockUserBuffer；若任何分支需要跨线程重投递（WorkItem / Oplock 异步等待）或退回经典 IOQ，
-     * 必须仍在当前客户端线程 PASSIVE_LEVEL 立即执行 FspLockUserBuffer 锁页，绝不在非原进程解引用裸 UserBuffer。
+     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、长度 <= 1 MiB、
+     * 未挂载 FSP-Passthrough Extent 映射且 Ring 活跃时，延迟 FspLockUserBuffer；
+     * 若挂载了 PassthroughMap 则直接前置锁页供下层直通 IRP 零拷贝复用 Irp->MdlAddress；
+     * 若任何分支需要跨线程重投递（WorkItem / Oplock 异步等待）、并发命中新挂 PassthroughMap
+     * 或退回经典 IOQ，必须先释放 FileNode 锁并在当前客户端线程 PASSIVE_LEVEL 执行 FspLockUserBuffer，
+     * 绝不在非原进程解引用裸 UserBuffer，也不持 FCB 锁触发 MmProbeAndLockPages。
      */
     BOOLEAN DeferredMdlLock =
         0 == Irp->MdlAddress &&
         UserMode == Irp->RequestorMode &&
         !PagingIo &&
+        !HasPassthroughMap &&
         PASSIVE_LEVEL == KeGetCurrentIrql() &&
         0 < WriteLength &&
         WriteLength <= FSP_RING_MAX_PAYLOAD_SIZE &&
@@ -491,16 +504,22 @@ static NTSTATUS FspFsvolWriteNonCached(
             return Result;
     }
 
-    BOOLEAN AllowConcurrentWrite = FspFileNodeAllowsConcurrentNonCachedWrite(FsvolDeviceExtension, FileNode);
+    BOOLEAN DisableConcurrentWrite =
+        FlagOn(FilePolicySnap, FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE);
+    BOOLEAN AllowConcurrentWrite = !DisableConcurrentWrite &&
+        (FlagOn(FilePolicySnap, FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE) ||
+         0 != FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite);
+    BOOLEAN PassthroughSharedOk = HasPassthroughMap && !DisableConcurrentWrite;
     BOOLEAN SharedLock = FALSE;
+    BOOLEAN SharedAllowsFallback = FALSE;
 
     /*
-     * 安全的非缓存并发覆盖写：当卷或单文件策略开启并发非缓存覆盖写且满足全部前置条件
-     * （非 PagingIo、非追加写、非命名流、无偏移溢出、无活跃缓存/Standby 节、文件信息未过期且
-     * WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行；
+     * 安全的非缓存并发覆盖写：当卷/单文件策略开启并发非缓存覆盖写或文件启用 FSP-Passthrough
+     * （且单文件策略未显式禁并发）并满足全部前置条件（非 PagingIo、非追加写、非命名流、无偏移溢出、
+     * 无活跃缓存/Standby 节、WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行；
      * 任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
      */
-    if (AllowConcurrentWrite &&
+    if ((AllowConcurrentWrite || PassthroughSharedOk) &&
         !PagingIo &&
         !WriteToEndOfFile &&
         0 == FileNode->MainFileNode &&
@@ -522,21 +541,33 @@ static NTSTATUS FspFsvolWriteNonCached(
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
         }
 
+        UINT32 LockedPolicy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+        BOOLEAN LockedDisableCw = FlagOn(LockedPolicy, FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE);
+        BOOLEAN LockedAllowCw = !LockedDisableCw &&
+            (FlagOn(LockedPolicy, FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE) ||
+             0 != FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite);
+        BOOLEAN LockedPtSharedOk = HasPassthroughMap && !LockedDisableCw;
         UINT64 FileInfoExp = (UINT64)ReadAcquire64((volatile LONG64 *)&FileNode->FileInfoExpirationTime);
         UINT64 CurFileSize = (UINT64)FileNode->Header.FileSize.QuadPart;
+        BOOLEAN CanConcurrentWrite =
+            LockedAllowCw &&
+            FspExpirationTimeValidEx(FileInfoExp, KeQueryInterruptTime());
         if (0 == FileObject->SectionObjectPointer->DataSectionObject &&
             0 == FileObject->SectionObjectPointer->SharedCacheMap &&
-            FspExpirationTimeValidEx(FileInfoExp, KeQueryInterruptTime()) &&
             CurFileSize <= (UINT64)MAXLONGLONG &&
-            (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize)
+            (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize &&
+            (CanConcurrentWrite || LockedPtSharedOk))
         {
             SharedLock = TRUE;
-            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteHits);
+            SharedAllowsFallback = CanConcurrentWrite;
+            if (CanConcurrentWrite)
+                InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteHits);
         }
         else
         {
             FspFileNodeRelease(FileNode, Full);
-            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
+            if (AllowConcurrentWrite)
+                InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
         }
     }
     else if (AllowConcurrentWrite && !PagingIo)
@@ -562,19 +593,26 @@ acquire_exclusive:
         }
     }
 
+    /* 获锁后复检单文件只读快照策略，防止与并发策略切换及 Passthrough 写竞态 */
+    if (!PagingIo && FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
+    {
+        FspFileNodeRelease(FileNode, Full);
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    }
+
     /* perform oplock check */
     if (!PagingIo)
     {
         if (DeferredMdlLock && FsRtlCurrentOplock(FspFileNodeAddrOfOplock(FileNode)))
         {
-            /* 存在活跃 Oplock 可能异步挂起 IRP 并在非客户端线程续跑：必须在客户端线程先行锁页 */
+            /* 存在活跃 Oplock 可能异步挂起 IRP 并在非客户端线程续跑：先释放 FCB 锁再在客户端线程锁页 */
+            FspFileNodeRelease(FileNode, Full);
             Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
             if (!NT_SUCCESS(Result))
-            {
-                FspFileNodeRelease(FileNode, Full);
                 return Result;
-            }
             DeferredMdlLock = FALSE;
+            SharedLock = FALSE;
+            goto acquire_exclusive;
         }
 
         Result = FspFileNodeOplockCheckAsync(
@@ -604,7 +642,8 @@ acquire_exclusive:
             /* 并发缓存读抢先初始化了 DataSectionObject：释放共享锁退回排他刷缓路径 */
             FspFileNodeRelease(FileNode, Full);
             SharedLock = FALSE;
-            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
+            if (AllowConcurrentWrite)
+                InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
             goto acquire_exclusive;
         }
 
@@ -620,14 +659,72 @@ acquire_exclusive:
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
         }
 
-        Result = FspFileNodeFlushAndPurgeCache(FileNode,
-            IrpSp->Parameters.Write.ByteOffset.QuadPart,
-            IrpSp->Parameters.Write.Length,
-            TRUE);
+        PVOID CurDataSection = FileObject->SectionObjectPointer->DataSectionObject;
+        if (0 == FileObject->SectionObjectPointer->SharedCacheMap &&
+            0 == FileObject->SectionObjectPointer->ImageSectionObject &&
+            !MmDoesFileHaveUserWritableReferences(FileObject->SectionObjectPointer) &&
+            FileNode->StandbySkipDataSection != CurDataSection)
+        {
+            /* 与 read.c 对齐：无用户映射且无 SharedCacheMap 时整文件刷逐并关闭 Standby DataSectionObject，
+             * 避免后台扫描遗留 Standby 节持续阻断并发覆盖写与 FSP-Passthrough 直通写快路径。 */
+            Result = FspFileNodeFlushAndPurgeCache(FileNode, 0, 0, TRUE);
+            if (NT_SUCCESS(Result))
+            {
+                if (!MmForceSectionClosed(&FileNode->NonPaged->SectionObjectPointers, FALSE))
+                {
+                    FileNode->StandbySkipDataSection = CurDataSection;
+                    InterlockedIncrement64(&FsvolDeviceExtension->DiagStandbySkipped);
+                }
+                else
+                {
+                    FileNode->StandbySkipDataSection = 0;
+                    InterlockedIncrement64(&FsvolDeviceExtension->DiagStandbyEvicted);
+                }
+            }
+        }
+        else
+        {
+            Result = FspFileNodeFlushAndPurgeCache(FileNode,
+                IrpSp->Parameters.Write.ByteOffset.QuadPart,
+                IrpSp->Parameters.Write.Length,
+                TRUE);
+        }
         if (!NT_SUCCESS(Result))
         {
             FspFileNodeRelease(FileNode, Full);
             return Result;
+        }
+    }
+
+    /* FSP-Passthrough v1 非缓存覆盖写内核零中转直通快路径 */
+    if (!PagingIo && !WriteToEndOfFile && 0 == FileNode->MainFileNode &&
+        0 == FileObject->SectionObjectPointer->DataSectionObject &&
+        0 == FileObject->SectionObjectPointer->SharedCacheMap)
+    {
+        if (DeferredMdlLock &&
+            0 != FileNode->NonPaged &&
+            0 != ReadPointerAcquire((PVOID volatile *)&FileNode->NonPaged->PassthroughMap))
+        {
+            /* 并发 SET_EXTENTS 刚挂载了 PassthroughMap：释放 FCB 锁在客户端线程补锁 MDL 后重试 */
+            FspFileNodeRelease(FileNode, Full);
+            Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+            if (!NT_SUCCESS(Result))
+                return Result;
+            DeferredMdlLock = FALSE;
+            HasPassthroughMap = TRUE;
+            SharedLock = FALSE;
+            goto acquire_exclusive;
+        }
+
+        if (FspPassthroughTryDirectWrite(
+            FsvolDeviceObject, FileNode, FileObject, Irp, WriteOffset, WriteLength, &Result))
+            return Result;
+
+        if (SharedLock && !SharedAllowsFallback)
+        {
+            FspFileNodeRelease(FileNode, Full);
+            SharedLock = FALSE;
+            goto acquire_exclusive;
         }
     }
 
