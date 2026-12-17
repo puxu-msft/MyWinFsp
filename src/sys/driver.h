@@ -33,6 +33,9 @@
 #include <winfsp/fsctl.h>
 #include <winfsp/fsp_ring.h>
 #include <winfsp/fsp_passthrough.h>
+#ifdef FSP_COV_ENABLE
+#include <winfsp/fsp_coverage.h>
+#endif
 #include <winfsp/fsext.h>
 
 #include <shared/ku/config.h>
@@ -1325,6 +1328,15 @@ VOID FspRingVolumeDetach(
     BOOLEAN CancelIrps);
 VOID FspRingVolumeFini(
     PDEVICE_OBJECT FsvolDeviceObject);
+
+#ifdef FSP_COV_ENABLE
+VOID FspCovInitialize(VOID);
+VOID FspCovFinalize(VOID);
+NTSTATUS FspCovDeviceControl(
+    PDEVICE_OBJECT FsctlDeviceObject,
+    PIRP Irp,
+    PIO_STACK_LOCATION IrpSp);
+#endif
 typedef struct
 {
     /* read-only after creation (and insertion in the ContextTable) */
