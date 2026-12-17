@@ -308,6 +308,13 @@ static NTSTATUS FspFsctlDeviceControl(
     case FSP_IOCTL_RING_DETACH:
         Result = FspRingDeviceControl(FsctlDeviceObject, Irp, IrpSp);
         break;
+#ifdef FSP_COV_ENABLE
+    case FSP_IOCTL_COV_QUERY_INFO:
+    case FSP_IOCTL_COV_SNAPSHOT:
+    case FSP_IOCTL_COV_GET_PC_TABLE:
+        Result = FspCovDeviceControl(FsctlDeviceObject, Irp, IrpSp);
+        break;
+#endif
     }
 
     return Result;

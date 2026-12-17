@@ -139,6 +139,9 @@ NTSTATUS DriverEntry(
 
     FspDriverObject = DriverObject;
     FspDriverMultiVersionInitialize();
+#ifdef FSP_COV_ENABLE
+    FspCovInitialize();
+#endif
 
     ExInitializeFastMutex(&FspDriverUnloadMutex);
     ExInitializeFastMutex(&FspDeviceGlobalMutex);
@@ -186,6 +189,10 @@ exit:
         if (InitDoneSilo)
             FspSiloFinalize();
 
+#ifdef FSP_COV_ENABLE
+        FspCovFinalize();
+#endif
+
         FSP_TRACE_FINI();
     }
 
@@ -208,6 +215,10 @@ VOID DriverUnload(
     FspFastIoBufferFinalize();
 
     FspSiloFinalize();
+
+#ifdef FSP_COV_ENABLE
+    FspCovFinalize();
+#endif
 
     FSP_TRACE_FINI();
 
