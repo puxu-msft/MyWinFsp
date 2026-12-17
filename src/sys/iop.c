@@ -40,6 +40,8 @@ NTSTATUS FspIopDispatchPrepare(PIRP Irp, FSP_FSCTL_TRANSACT_REQ *Request);
 NTSTATUS FspIopDispatchComplete(PIRP Irp, FSP_FSCTL_TRANSACT_RSP *Response);
 
 #ifdef ALLOC_PRAGMA
+#pragma alloc_text(INIT, FspIopInitialize)
+#pragma alloc_text(PAGE, FspIopFinalize)
 #pragma alloc_text(PAGE, FspIopCreateRequestFunnel)
 #pragma alloc_text(PAGE, FspIopCreateRequestWorkItem)
 #pragma alloc_text(PAGE, FspIopDeleteRequest)
@@ -64,6 +66,46 @@ NTSTATUS FspIopDispatchComplete(PIRP Irp, FSP_FSCTL_TRANSACT_RSP *Response);
 #define REQ_HEADER_ALIGN_OVERHEAD       (sizeof(PVOID) + REQ_HEADER_ALIGN_MASK)
 #endif
 
+#define FSP_IOP_RESPONSE_LOOKASIDE_BIT  ((UINT_PTR)1)
+#define FSP_IOP_REQUEST_FIXED_SIZE      \
+    (sizeof(FSP_FSCTL_TRANSACT_REQ_HEADER) + sizeof(FSP_FSCTL_TRANSACT_REQ) + REQ_HEADER_ALIGN_OVERHEAD)
+
+static PAGED_LOOKASIDE_LIST FspIopRequestLookaside;
+static BOOLEAN FspIopRequestLookasideInitialized = FALSE;
+static volatile LONG64 FspIopRequestLookasideHits = 0;
+static volatile LONG64 FspIopRequestLookasideMisses = 0;
+
+VOID FspIopInitialize(VOID)
+{
+    ExInitializePagedLookasideList(
+        &FspIopRequestLookaside,
+        0, 0,
+        0,
+        FSP_IOP_REQUEST_FIXED_SIZE,
+        FSP_ALLOC_INTERNAL_TAG,
+        0);
+    FspIopRequestLookasideInitialized = TRUE;
+}
+
+VOID FspIopFinalize(VOID)
+{
+    PAGED_CODE();
+
+    if (FspIopRequestLookasideInitialized)
+    {
+        ExDeletePagedLookasideList(&FspIopRequestLookaside);
+        FspIopRequestLookasideInitialized = FALSE;
+    }
+}
+
+VOID FspIopGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
+{
+    if (0 != PHits)
+        *PHits = (UINT64)InterlockedCompareExchange64(&FspIopRequestLookasideHits, 0, 0);
+    if (0 != PMisses)
+        *PMisses = (UINT64)InterlockedCompareExchange64(&FspIopRequestLookasideMisses, 0, 0);
+}
+
 NTSTATUS FspIopCreateRequestFunnel(
     PIRP Irp, PUNICODE_STRING FileName, ULONG ExtraSize, FSP_IOP_REQUEST_FINI *RequestFini,
     ULONG Flags, FSP_FSCTL_TRANSACT_REQ **PRequest)
@@ -73,6 +115,7 @@ NTSTATUS FspIopCreateRequestFunnel(
     FSP_FSCTL_TRANSACT_REQ_HEADER *RequestHeader;
     FSP_FSCTL_TRANSACT_REQ_WORK_ITEM *RequestWorkItem = 0;
     FSP_FSCTL_TRANSACT_REQ *Request;
+    BOOLEAN FromLookaside = FALSE;
 
     *PRequest = 0;
 
@@ -82,8 +125,23 @@ NTSTATUS FspIopCreateRequestFunnel(
     if (FSP_FSCTL_TRANSACT_REQ_SIZEMAX < sizeof *Request + ExtraSize)
         return STATUS_INVALID_PARAMETER;
 
-    if (FlagOn(Flags, FspIopCreateRequestMustSucceedFlag))
+    if (0 == FileName && 0 == ExtraSize && 0 == Flags && FspIopRequestLookasideInitialized)
     {
+        RequestHeader = ExAllocateFromPagedLookasideList(&FspIopRequestLookaside);
+        if (0 != RequestHeader)
+        {
+            FromLookaside = TRUE;
+            InterlockedIncrement64(&FspIopRequestLookasideHits);
+        }
+        else
+        {
+            InterlockedIncrement64(&FspIopRequestLookasideMisses);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    else if (FlagOn(Flags, FspIopCreateRequestMustSucceedFlag))
+    {
+        InterlockedIncrement64(&FspIopRequestLookasideMisses);
         RequestHeader = FspAllocatePoolMustSucceed(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
@@ -99,6 +157,7 @@ NTSTATUS FspIopCreateRequestFunnel(
     }
     else
     {
+        InterlockedIncrement64(&FspIopRequestLookasideMisses);
         RequestHeader = ExAllocatePoolWithTag(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
@@ -129,6 +188,8 @@ NTSTATUS FspIopCreateRequestFunnel(
     RtlZeroMemory(RequestHeader, sizeof *RequestHeader + sizeof *Request + ExtraSize);
     RequestHeader->RequestFini = RequestFini;
     RequestHeader->WorkItem = RequestWorkItem;
+    if (FromLookaside)
+        RequestHeader->Response = (FSP_FSCTL_TRANSACT_RSP *)FSP_IOP_RESPONSE_LOOKASIDE_BIT;
 
     Request = (PVOID)RequestHeader->RequestBuf;
     Request->Size = (UINT16)(sizeof *Request + ExtraSize);
@@ -179,12 +240,15 @@ VOID FspIopDeleteRequest(FSP_FSCTL_TRANSACT_REQ *Request)
     PAGED_CODE();
 
     FSP_FSCTL_TRANSACT_REQ_HEADER *RequestHeader = (PVOID)((PUINT8)Request - sizeof *RequestHeader);
+    BOOLEAN FromLookaside = 0 != ((UINT_PTR)RequestHeader->Response & FSP_IOP_RESPONSE_LOOKASIDE_BIT);
+    FSP_FSCTL_TRANSACT_RSP *ResponsePtr =
+        (FSP_FSCTL_TRANSACT_RSP *)((UINT_PTR)RequestHeader->Response & ~FSP_IOP_RESPONSE_LOOKASIDE_BIT);
 
     if (0 != RequestHeader->RequestFini)
         RequestHeader->RequestFini(Request, RequestHeader->Context);
 
-    if (0 != RequestHeader->Response)
-        FspFree(RequestHeader->Response);
+    if (0 != ResponsePtr)
+        FspFree(ResponsePtr);
 
     if (0 != RequestHeader->WorkItem)
         FspFree(RequestHeader->WorkItem);
@@ -193,7 +257,10 @@ VOID FspIopDeleteRequest(FSP_FSCTL_TRANSACT_REQ *Request)
     RequestHeader = ((PVOID *)RequestHeader)[-1];
 #endif
 
-    FspFree(RequestHeader);
+    if (FromLookaside)
+        ExFreeToPagedLookasideList(&FspIopRequestLookaside, RequestHeader);
+    else
+        FspFree(RequestHeader);
 }
 
 VOID FspIopResetRequest(FSP_FSCTL_TRANSACT_REQ *Request, FSP_IOP_REQUEST_FINI *RequestFini)
@@ -375,16 +442,19 @@ VOID FspIopSetIrpResponse(PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response)
 
     FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
     FSP_FSCTL_TRANSACT_REQ_HEADER *RequestHeader = (PVOID)((PUINT8)Request - sizeof *RequestHeader);
+    UINT_PTR LookasideBit = (UINT_PTR)RequestHeader->Response & FSP_IOP_RESPONSE_LOOKASIDE_BIT;
+    FSP_FSCTL_TRANSACT_RSP *OldResponse =
+        (FSP_FSCTL_TRANSACT_RSP *)((UINT_PTR)RequestHeader->Response & ~FSP_IOP_RESPONSE_LOOKASIDE_BIT);
 
     ASSERT(0 != Request);
 
-    if (0 != Response && RequestHeader->Response != Response)
+    if (0 != Response && OldResponse != Response)
     {
-        if (0 != RequestHeader->Response)
-            FspFree(RequestHeader->Response);
-        RequestHeader->Response = FspAllocMustSucceed(Response->Size);
-        RtlCopyMemory(RequestHeader->Response, Response, Response->Size);
-        Response = RequestHeader->Response;
+        if (0 != OldResponse)
+            FspFree(OldResponse);
+        FSP_FSCTL_TRANSACT_RSP *NewResponse = FspAllocMustSucceed(Response->Size);
+        RtlCopyMemory(NewResponse, Response, Response->Size);
+        RequestHeader->Response = (FSP_FSCTL_TRANSACT_RSP *)((UINT_PTR)NewResponse | LookasideBit);
     }
 }
 
@@ -395,7 +465,7 @@ FSP_FSCTL_TRANSACT_RSP *FspIopIrpResponse(PIRP Irp)
     FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
     FSP_FSCTL_TRANSACT_REQ_HEADER *RequestHeader = (PVOID)((PUINT8)Request - sizeof *RequestHeader);
 
-    return RequestHeader->Response;
+    return (FSP_FSCTL_TRANSACT_RSP *)((UINT_PTR)RequestHeader->Response & ~FSP_IOP_RESPONSE_LOOKASIDE_BIT);
 }
 
 NTSTATUS FspIopDispatchPrepare(PIRP Irp, FSP_FSCTL_TRANSACT_REQ *Request)

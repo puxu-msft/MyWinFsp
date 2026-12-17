@@ -72,6 +72,10 @@ NTSTATUS MemfsConfigureRing(
     MEMFS *Memfs,
     const FSP_RING_CLIENT_CONFIG *Config,
     PWSTR StatsOutputPath);
+NTSTATUS MemfsConfigureRingAsync(
+    MEMFS *Memfs,
+    BOOLEAN EnableAsync,
+    ULONG AsyncDelayUs);
 NTSTATUS MemfsStart(MEMFS *Memfs);
 VOID MemfsStop(MEMFS *Memfs);
 FSP_FILE_SYSTEM *MemfsFileSystem(MEMFS *Memfs);

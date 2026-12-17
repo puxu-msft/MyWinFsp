@@ -67,6 +67,7 @@ FSP_DRIVER_DISPATCH FspDirectoryControl;
 #pragma alloc_text(PAGE, FspFsvolDirectoryControl)
 #pragma alloc_text(PAGE, FspFsvolDirectoryControlPrepare)
 #pragma alloc_text(PAGE, FspFsvolDirectoryControlComplete)
+#pragma alloc_text(PAGE, FspFsvolQueryDirectoryCompleteRing)
 #pragma alloc_text(PAGE, FspFsvolQueryDirectoryRequestFini)
 #pragma alloc_text(PAGE, FspDirectoryControl)
 #endif
@@ -1014,6 +1015,123 @@ NTSTATUS FspFsvolDirectoryControlComplete(
         IRP_MN_QUERY_DIRECTORY == IrpSp->MinorFunction ?
             FileInformationClassSym(IrpSp->Parameters.QueryDirectory.FileInformationClass) : "",
         IRP_MN_QUERY_DIRECTORY == IrpSp->MinorFunction ? ", " : "",
+        IrpSp->FileObject);
+}
+
+/* [长期有效] FSP-Ring v2 QueryDirectory 零双读完成入口：使用调用方已单次快照至内核私有缓冲的 KernelDirBuf */
+NTSTATUS FspFsvolQueryDirectoryCompleteRing(
+    PIRP Irp,
+    NTSTATUS Status,
+    PVOID KernelDirBuf,
+    ULONG BytesTransferred)
+{
+    FSP_ENTER_IOC(PAGED_CODE());
+
+    if (!NT_SUCCESS(Status))
+    {
+        Irp->IoStatus.Information = 0;
+        Result = Status;
+        FSP_RETURN();
+    }
+
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+    if (BytesTransferred > Request->Req.QueryDirectory.Length)
+        FSP_RETURN(Result = STATUS_INTERNAL_ERROR);
+
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+    BOOLEAN ReturnSingleEntry = BooleanFlagOn(IrpSp->Flags, SL_RETURN_SINGLE_ENTRY);
+    FILE_INFORMATION_CLASS FileInformationClass = IrpSp->Parameters.QueryDirectory.FileInformationClass;
+    PVOID Buffer = MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+    ULONG Length = IrpSp->Parameters.QueryDirectory.Length;
+    PVOID DirInfoBuffer;
+    ULONG DirInfoSize;
+
+    ASSERT(FileNode == FileDesc->FileNode);
+
+    if (0 == Buffer)
+        FSP_RETURN(Result = STATUS_INSUFFICIENT_RESOURCES);
+
+    if (0 == BytesTransferred)
+    {
+        Result = !FileDesc->DirectoryHasSuchFile ?
+            STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+        FSP_RETURN();
+    }
+
+    ULONG ChangeNumber = 0;
+    if (0 != FspIopRequestContext(Request, RequestFileNode))
+    {
+        ChangeNumber = FspFileNodeDirInfoChangeNumber(FileNode);
+        FspIopRequestContext(Request, RequestFileNode) = 0;
+        FspFileNodeReleaseOwner(FileNode, Full, Request);
+    }
+
+    /* Ring 门铃线程不持任何 FileNode 锁且处于 PASSIVE_LEVEL，可直接排他获取并处理 */
+    FspFileNodeAcquireExclusive(FileNode, Full);
+
+    if (0 == Request->Req.QueryDirectory.Pattern.Size &&
+        0 == Request->Req.QueryDirectory.Marker.Size &&
+        FspFileNodeTrySetDirInfo(FileNode, KernelDirBuf, BytesTransferred, ChangeNumber) &&
+        FspFileNodeReferenceDirInfo(FileNode, &DirInfoBuffer, &DirInfoSize))
+    {
+        Result = FspFsvolQueryDirectoryCopyCache(FileDesc,
+            TRUE,
+            FileInformationClass, ReturnSingleEntry,
+            DirInfoBuffer, DirInfoSize, Buffer, &Length);
+
+        FspFileNodeDereferenceDirInfo(DirInfoBuffer);
+    }
+    else
+    {
+        Result = FspFsvolQueryDirectoryCopyInPlace(FileDesc,
+            FileInformationClass, ReturnSingleEntry,
+            (FSP_FSCTL_DIR_INFO *)KernelDirBuf, BytesTransferred, Buffer, &Length);
+    }
+
+    if (NT_SUCCESS(Result) && 0 == Length)
+    {
+        PDEVICE_OBJECT FsvolDeviceObject = IrpSp->DeviceObject;
+        FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+            FspFsvolDeviceExtension(FsvolDeviceObject);
+
+        FspFileNodeConvertExclusiveToShared(FileNode, Full);
+        FspIopResetRequest(Request, FspFsvolQueryDirectoryRequestFini);
+
+        Request->Req.QueryDirectory.Address = 0;
+        Request->Req.QueryDirectory.Marker.Offset = 0;
+        Request->Req.QueryDirectory.Marker.Size = 0;
+        if (0 != FileDesc->DirectoryMarker.Buffer)
+        {
+            ASSERT(
+                FsvolDeviceExtension->VolumeParams.MaxComponentLength * sizeof(WCHAR) >=
+                FileDesc->DirectoryMarker.Length);
+
+            Request->Req.QueryDirectory.Marker.Offset =
+                Request->FileName.Size + Request->Req.QueryDirectory.Pattern.Size;
+            Request->Req.QueryDirectory.Marker.Size =
+                FileDesc->DirectoryMarker.Length + sizeof(WCHAR);
+            RtlCopyMemory(Request->Buffer + Request->Req.QueryDirectory.Marker.Offset,
+                FileDesc->DirectoryMarker.Buffer, FileDesc->DirectoryMarker.Length);
+            *(PWSTR)(Request->Buffer +
+                Request->Req.QueryDirectory.Marker.Offset +
+                FileDesc->DirectoryMarker.Length) = L'\0';
+        }
+
+        FspFileNodeSetOwner(FileNode, Full, Request);
+        FspIopRequestContext(Request, RequestFileNode) = FileNode;
+
+        if (!FspRingTryPostIrp(FsvolDeviceExtension, Irp, FALSE, &Result))
+            FspIoqPostIrp(FsvolDeviceExtension->Ioq, Irp, &Result);
+    }
+    else
+    {
+        FspFileNodeRelease(FileNode, Full);
+        Irp->IoStatus.Information = Length;
+    }
+
+    FSP_LEAVE_IOC("RingQueryDir FileObject=%p",
         IrpSp->FileObject);
 }
 

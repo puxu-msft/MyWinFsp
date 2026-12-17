@@ -1198,6 +1198,9 @@ NTSTATUS FspVolumeFastTransact(
         TRUE :
         FspFsctlTransactCanProduceRequest(Request, BufferEnd));
     LoopCount = FspIoqPendingIrpCount(FsvolDeviceExtension->Ioq);
+    /* [长期有效] 限制单批单线程最多拉取 16 条（1 + 15），防止 mt4 高 QD 下单线程独占全部挂起 IRP 饿死同伴 */
+    if (FSP_FUNCTION_FROM_CTL_CODE(FSP_FSCTL_TRANSACT_BATCH) == ControlFunction && LoopCount > 15U)
+        LoopCount = 15U;
     for (;;)
     {
         PendingIrpRequest = FspIrpRequest(PendingIrp);

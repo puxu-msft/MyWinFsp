@@ -95,7 +95,8 @@ BOOLEAN FspFastIoRead(
         FSP_RETURN(Result = TRUE);
 
     /* does the file support caching? */
-    if (!FlagOn(FileObject->Flags, FO_CACHE_SUPPORTED))
+    if (!FlagOn(FileObject->Flags, FO_CACHE_SUPPORTED) ||
+        FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_DIRECT_BYPASS_CACHE))
         FSP_RETURN(Result = FALSE);
 
     /* try to acquire the FileNode Main shared */
@@ -123,7 +124,8 @@ BOOLEAN FspFastIoRead(
 
     /* trim ReadLength; the cache manager does not tolerate reads beyond file size */
     ASSERT(FspTimeoutInfinity32 ==
-        FspFsvolDeviceExtension(FsvolDeviceObject)->VolumeParams.FileInfoTimeout);
+        FspFsvolDeviceExtension(FsvolDeviceObject)->VolumeParams.FileInfoTimeout ||
+        FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA));
     FspFileNodeGetFileInfo(FileNode, &FileInfo);
     if ((UINT64)ReadOffset.QuadPart >= FileInfo.FileSize)
     {
@@ -192,6 +194,7 @@ static NTSTATUS FspFsvolRead(
 
     /* are we doing cached or non-cached I/O? */
     if (FlagOn(FileObject->Flags, FO_CACHE_SUPPORTED) &&
+        !FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_DIRECT_BYPASS_CACHE) &&
         !FlagOn(Irp->Flags, IRP_PAGING_IO | IRP_NOCACHE))
         Result = FspFsvolReadCached(FsvolDeviceObject, Irp, IrpSp, IoIsOperationSynchronous(Irp));
     else
@@ -246,7 +249,8 @@ static NTSTATUS FspFsvolReadCached(
 
     /* trim ReadLength; the cache manager does not tolerate reads beyond file size */
     ASSERT(FspTimeoutInfinity32 ==
-        FspFsvolDeviceExtension(FsvolDeviceObject)->VolumeParams.FileInfoTimeout);
+        FspFsvolDeviceExtension(FsvolDeviceObject)->VolumeParams.FileInfoTimeout ||
+        FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA));
     FspFileNodeGetFileInfo(FileNode, &FileInfo);
     if ((UINT64)ReadOffset.QuadPart >= FileInfo.FileSize)
     {
@@ -261,7 +265,7 @@ static NTSTATUS FspFsvolReadCached(
     {
         FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
             FspFsvolDeviceExtension(FsvolDeviceObject);
-        if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+        if (FspFileNodeAllowsConcurrentNonCachedWrite(FsvolDeviceExtension, FileNode) &&
             0 == FileObject->SectionObjectPointer->SharedCacheMap)
         {
             /*
@@ -451,10 +455,18 @@ static NTSTATUS FspFsvolReadNonCached(
                 Result = FspFileNodeFlushAndPurgeCache(FileNode, 0, 0, FALSE);
                 if (NT_SUCCESS(Result))
                 {
+                    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
+                        FspFsvolDeviceExtension(FsvolDeviceObject);
                     if (!MmForceSectionClosed(&FileNode->NonPaged->SectionObjectPointers, FALSE))
+                    {
                         FileNode->StandbySkipDataSection = CurDataSection;
+                        InterlockedIncrement64(&FsvolDeviceExtension->DiagStandbySkipped);
+                    }
                     else
+                    {
                         FileNode->StandbySkipDataSection = 0;
+                        InterlockedIncrement64(&FsvolDeviceExtension->DiagStandbyEvicted);
+                    }
                 }
             }
             else

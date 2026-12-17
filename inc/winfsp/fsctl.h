@@ -246,7 +246,8 @@ enum
     UINT32 StreamInfoTimeoutValid:1;    /* StreamInfoTimeout field is valid */\
     UINT32 EaTimeoutValid:1;            /* EaTimeout field is valid */\
     UINT32 ConcurrentNonCachedWrite:1;  /* allow concurrent non-cached overwrite writes */\
-    UINT32 KmAdditionalReservedFlags:26;\
+    UINT32 SupportsExtentAndSparseFsctl:1; /* allow FSCTL_DUPLICATE_EXTENTS/SET_SPARSE/SET_ZERO_DATA/QUERY_ALLOCATED_RANGES */\
+    UINT32 KmAdditionalReservedFlags:25;\
     UINT32 VolumeInfoTimeout;           /* volume info timeout (millis); overrides FileInfoTimeout */\
     UINT32 DirInfoTimeout;              /* dir info timeout (millis); overrides FileInfoTimeout */\
     UINT32 SecurityTimeout;             /* security info timeout (millis); overrides FileInfoTimeout */\
@@ -293,12 +294,62 @@ typedef struct
 } FSP_FSCTL_FILE_INFO;
 FSP_FSCTL_STATIC_ASSERT(72 == sizeof(FSP_FSCTL_FILE_INFO),
     "sizeof(FSP_FSCTL_FILE_INFO) must be exactly 72.");
+/* [长期有效] 单文件级动态策略标志（可在 Open/Create 通过 FSP_FSCTL_OPEN_FILE_INFO.FilePolicy 返回） */
+#define FSP_FILE_POLICY_DEFAULT                     0x00000000U
+#define FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE  0x00000001U
+#define FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE    0x00000002U
+#define FSP_FILE_POLICY_IMMUTABLE_DATA              0x00000004U
+#define FSP_FILE_POLICY_DIRECT_BYPASS_CACHE         0x00000008U
+#define FSP_FILE_POLICY_VALID_MASK                  0x0000000FU
+
 typedef struct
 {
     FSP_FSCTL_FILE_INFO FileInfo;
     PWSTR NormalizedName;
     UINT16 NormalizedNameSize;
+    UINT16 Reserved0;
+    UINT32 FilePolicy;
 } FSP_FSCTL_OPEN_FILE_INFO;
+
+/* [长期有效] 原生 FSCTL 透传线格式载荷（承载于 FSP_FSCTL_TRANSACT_REQ/RSP.Buffer） */
+typedef struct
+{
+    UINT64 SrcUserContext;
+    UINT64 SrcUserContext2;
+    UINT64 SourceFileOffset;
+    UINT64 TargetFileOffset;
+    UINT64 ByteCount;
+    UINT32 Flags;
+    UINT32 Reserved0;
+} FSP_FSCTL_DUPLICATE_EXTENTS_REQ;
+FSP_FSCTL_STATIC_ASSERT(48 == sizeof(FSP_FSCTL_DUPLICATE_EXTENTS_REQ),
+    "sizeof(FSP_FSCTL_DUPLICATE_EXTENTS_REQ) must be exactly 48.");
+
+typedef struct
+{
+    UINT32 SetSparse;
+    UINT32 Reserved0;
+} FSP_FSCTL_SET_SPARSE_REQ;
+FSP_FSCTL_STATIC_ASSERT(8 == sizeof(FSP_FSCTL_SET_SPARSE_REQ),
+    "sizeof(FSP_FSCTL_SET_SPARSE_REQ) must be exactly 8.");
+
+typedef struct
+{
+    UINT64 FileOffset;
+    UINT64 BeyondFinalZero;
+} FSP_FSCTL_SET_ZERO_DATA_REQ;
+FSP_FSCTL_STATIC_ASSERT(16 == sizeof(FSP_FSCTL_SET_ZERO_DATA_REQ),
+    "sizeof(FSP_FSCTL_SET_ZERO_DATA_REQ) must be exactly 16.");
+
+typedef struct
+{
+    UINT64 FileOffset;
+    UINT64 Length;
+    UINT32 MaxOutputLength;
+    UINT32 Reserved0;
+} FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ;
+FSP_FSCTL_STATIC_ASSERT(24 == sizeof(FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ),
+    "sizeof(FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ) must be exactly 24.");
 typedef struct
 {
     UINT16 Size;
@@ -567,6 +618,8 @@ typedef struct
                 FSP_FSCTL_TRANSACT_BUF FileName;
                 UINT32 DisableCache:1;
                 UINT32 HasSecurityDescriptor:1;
+                UINT32 FilePolicy:8;
+                UINT32 ReservedFlags:22;
             } Opened;
             /* IoStatus.Status == STATUS_REPARSE */
             struct

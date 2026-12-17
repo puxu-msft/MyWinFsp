@@ -23,8 +23,9 @@
 
 #define SafeGetCurrentProcessId()       (PsGetProcessId(PsGetCurrentProcess()))
 
+/* [长期有效] 最低 64 槽 (4 MiB 懒分配 VA/进程)，消除 mt4 QD=32/64 批处理 64K 读触发 alloc_no_reuse VAD/TLB 抖动 */
 #define FspProcessBufferCountMax        \
-    (4 >= FspProcessorCount ? 16L : (16 <= FspProcessorCount ? 64L : (LONG)(FspProcessorCount * 4U)))
+    (8 >= FspProcessorCount ? 64L : (16 <= FspProcessorCount ? 128L : (LONG)(FspProcessorCount * 8U)))
 #define ProcessBufferBucketCount        61  /* are you going to have that many file systems? */
 
 typedef struct _FSP_PROCESS_BUFFER_ITEM

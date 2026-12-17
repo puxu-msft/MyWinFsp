@@ -66,6 +66,16 @@ enum
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactLookaside;
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactBatchLookaside;
 static BOOLEAN FspFastIoBuffersInitialized = FALSE;
+static volatile LONG64 FspFastIoLookasideHits = 0;
+static volatile LONG64 FspFastIoLookasideMisses = 0;
+
+VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
+{
+    if (0 != PHits)
+        *PHits = (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideHits, 0, 0);
+    if (0 != PMisses)
+        *PMisses = (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideMisses, 0, 0);
+}
 
 VOID FspFastIoBufferInitialize(VOID)
 {
@@ -106,16 +116,31 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
     {
         if (FSP_FSCTL_TRANSACT_RSP_SIZEMAX >= BufferSize)
         {
-            *PBufKind = FspFastIoBufSingle;
-            return ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
+            PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
+            if (0 != Ptr)
+            {
+                InterlockedIncrement64(&FspFastIoLookasideHits);
+                *PBufKind = FspFastIoBufSingle;
+                return Ptr;
+            }
+            InterlockedIncrement64(&FspFastIoLookasideMisses);
+            return 0;
         }
         if (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN >= BufferSize)
         {
-            *PBufKind = FspFastIoBufBatch;
-            return ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
+            PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
+            if (0 != Ptr)
+            {
+                InterlockedIncrement64(&FspFastIoLookasideHits);
+                *PBufKind = FspFastIoBufBatch;
+                return Ptr;
+            }
+            InterlockedIncrement64(&FspFastIoLookasideMisses);
+            return 0;
         }
     }
 
+    InterlockedIncrement64(&FspFastIoLookasideMisses);
     *PBufKind = FspFastIoBufPool;
     return FspAllocNonPaged(BufferSize);
 }
@@ -306,6 +331,8 @@ static NTSTATUS FspFsctlDeviceControl(
     case FSP_IOCTL_RING_ATTACH:
     case FSP_IOCTL_RING_DOORBELL:
     case FSP_IOCTL_RING_DETACH:
+    case FSP_IOCTL_INVALIDATE_FILE_CACHE:
+    case FSP_IOCTL_VOL_DIAG_SNAPSHOT:
         Result = FspRingDeviceControl(FsctlDeviceObject, Irp, IrpSp);
         break;
     }

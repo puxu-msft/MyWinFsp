@@ -1,7 +1,7 @@
 /**
  * @file winfsp/fsp_ring.h
  *
- * [长期有效] FSP-Ring v1 版本化共享内存 SPSC 传输协议头。
+ * [长期有效] FSP-Ring v2 (0x00020000) 共享内存传输协议头与卷级扩展控制面 IOCTL 契约。
  * 仅隶属 WinFsp 域内契约，不依赖或复用任何跨产品 Ring 定义。
  */
 
@@ -27,9 +27,9 @@ extern "C" {
 
 /* 协议魔数与版本号 */
 #define FSP_RING_MAGIC                  0x52505346U /* 'FSPR' (little-endian) */
-#define FSP_RING_PROTOCOL_VERSION       0x00010003U /* v1.3 (Pull Shared SQ + LIFO Hot Worker Wakeup + Per-Worker CQ/Slot) */
+#define FSP_RING_PROTOCOL_VERSION       0x00020000U /* v2.0 (真异步乱序完成 + 6 类操作集 + AuxArena + 语义透传 + 免 MDL 写) */
 
-/* FSP-Ring v1 控制面 IOCTL（仅用于已创建卷的控制句柄 FileObject->FsContext2） */
+/* FSP-Ring v2 与卷级扩展控制面 IOCTL（仅用于已创建卷的控制句柄 FileObject->FsContext2） */
 #define FSP_IOCTL_RING_QUERY_CAPS       \
     CTL_CODE(0x8000 | ('F' << 8) | 'W', 0x800 + 'R', METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define FSP_IOCTL_RING_ATTACH           \
@@ -38,17 +38,27 @@ extern "C" {
     CTL_CODE(0x8000 | ('F' << 8) | 'W', 0x800 + 'D', METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define FSP_IOCTL_RING_DETACH           \
     CTL_CODE(0x8000 | ('F' << 8) | 'W', 0x800 + 'X', METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define FSP_IOCTL_INVALIDATE_FILE_CACHE \
+    CTL_CODE(0x8000 | ('F' << 8) | 'W', 0x800 + 'C', METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define FSP_IOCTL_VOL_DIAG_SNAPSHOT     \
+    CTL_CODE(0x8000 | ('F' << 8) | 'W', 0x800 + 'G', METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* 能力标志位 */
-#define FSP_RING_CAP_READ_WRITE_QINFO   0x00000001U
-#define FSP_RING_CAP_LARGE_SLOTS        0x00000002U
-#define FSP_RING_CAP_EVENT_DOORBELL     0x00000004U
-#define FSP_RING_CAP_DIAG_COUNTERS      0x00000008U
-#define FSP_RING_CAP_MULTI_QUEUE        0x00000010U
-#define FSP_RING_CAP_FASTIO_INLINE      0x00000020U
-#define FSP_RING_CAP_PULL_SHARED_SQ     0x00000040U
-#define FSP_RING_CAP_LIFO_WAKEUP        0x00000080U
+#define FSP_RING_CAP_READ_WRITE_QINFO           0x00000001U
+#define FSP_RING_CAP_LARGE_SLOTS                0x00000002U
+#define FSP_RING_CAP_EVENT_DOORBELL             0x00000004U
+#define FSP_RING_CAP_DIAG_COUNTERS              0x00000008U
+#define FSP_RING_CAP_MULTI_QUEUE                0x00000010U
+#define FSP_RING_CAP_FASTIO_INLINE              0x00000020U
+#define FSP_RING_CAP_PULL_SHARED_SQ             0x00000040U
+#define FSP_RING_CAP_LIFO_WAKEUP                0x00000080U
 #define FSP_RING_CAP_CONCURRENT_NONCACHED_WRITE 0x00000100U
+#define FSP_RING_CAP_ASYNC_OOO_COMPLETE         0x00000200U
+#define FSP_RING_CAP_FLUSH_SETINFO_QDIR         0x00000400U
+#define FSP_RING_CAP_SEMANTIC_HINTS             0x00000800U
+#define FSP_RING_CAP_ZERO_MDL_WRITE             0x00001000U
+#define FSP_RING_CAP_PER_FILE_POLICY            0x00002000U
+#define FSP_RING_CAP_VOL_CONTROL_EXT            0x00004000U
 
 /* 队列与槽位规格常量 */
 #define FSP_RING_CACHELINE_SIZE         64U
@@ -60,7 +70,7 @@ extern "C" {
 #define FSP_RING_MAX_QUEUES             16U
 #define FSP_RING_DEFAULT_QUEUES         4U
 #define FSP_RING_QUEUE_ALL              0xFFFFFFFFU
-#define FSP_RING_MAX_SECTION_SIZE       (128ULL * 1024ULL * 1024ULL)
+#define FSP_RING_MAX_SECTION_SIZE       (256ULL * 1024ULL * 1024ULL)
 
 #define FSP_RING_DEFAULT_PULL_BATCH     8U
 #define FSP_RING_MAX_PULL_BATCH         8U
@@ -73,13 +83,29 @@ extern "C" {
 #define FSP_RING_LARGE_SLOT_SIZE        (1024U * 1024U)
 #define FSP_RING_MAX_PAYLOAD_SIZE       FSP_RING_LARGE_SLOT_SIZE
 
+/* AuxArena 槽位布局（用于 QueryDirectory 零裸指针有界收发）：
+ *   [0x00000..0x007FF] Pattern (2 KiB, NUL 结尾 UTF-16LE)
+ *   [0x00800..0x00FFF] Marker  (2 KiB, NUL 结尾 UTF-16LE)
+ *   [0x01000..0x10FFF] Output  (64 KiB, FSP_FSCTL_DIR_INFO 数组缓冲) */
+#define FSP_RING_AUX_PATTERN_OFFSET     0U
+#define FSP_RING_AUX_PATTERN_CAPACITY   2048U
+#define FSP_RING_AUX_MARKER_OFFSET      2048U
+#define FSP_RING_AUX_MARKER_CAPACITY    2048U
+#define FSP_RING_AUX_OUTPUT_OFFSET      4096U
+#define FSP_RING_AUX_OUTPUT_CAPACITY    (64U * 1024U)
+#define FSP_RING_AUX_SLOT_SIZE          (FSP_RING_AUX_OUTPUT_OFFSET + FSP_RING_AUX_OUTPUT_CAPACITY)
+
 #define FSP_RING_MIN_SMALL_SLOTS        1U
 #define FSP_RING_MAX_SMALL_SLOTS        256U
 #define FSP_RING_DEFAULT_SMALL_SLOTS    64U
 
 #define FSP_RING_MIN_LARGE_SLOTS        1U
-#define FSP_RING_MAX_LARGE_SLOTS        32U
+#define FSP_RING_MAX_LARGE_SLOTS        64U
 #define FSP_RING_DEFAULT_LARGE_SLOTS    4U
+
+#define FSP_RING_MIN_AUX_SLOTS          1U
+#define FSP_RING_MAX_AUX_SLOTS          32U
+#define FSP_RING_DEFAULT_AUX_SLOTS      4U
 
 #define FSP_RING_SLOT_NONE              0xFFFFFFFFU
 
@@ -87,6 +113,7 @@ extern "C" {
 #define FSP_RING_SLOT_KIND_NONE         0U
 #define FSP_RING_SLOT_KIND_SMALL        1U
 #define FSP_RING_SLOT_KIND_LARGE        2U
+#define FSP_RING_SLOT_KIND_AUX          3U
 
 /* 会话状态（KernelState） */
 #define FSP_RING_STATE_DETACHED         0L
@@ -100,11 +127,17 @@ extern "C" {
 #define FSP_RING_USER_STOPPING          2L
 
 /* SQE 标志位 */
-#define FSP_RING_SQE_FLAG_NONE          0x00000000U
-#define FSP_RING_SQE_FLAG_PAGING_IO     0x00000001U
-#define FSP_RING_SQE_FLAG_WRITE_EOF     0x00000002U
-#define FSP_RING_SQE_FLAG_CONSTRAINED   0x00000004U
-#define FSP_RING_SQE_FLAG_CONCURRENT_WRITE 0x00000008U /* 本写请求已由内核持共享 FileNode 锁放行（严格覆盖写、不改文件大小） */
+#define FSP_RING_SQE_FLAG_NONE             0x00000000U
+#define FSP_RING_SQE_FLAG_PAGING_IO        0x00000001U
+#define FSP_RING_SQE_FLAG_WRITE_EOF        0x00000002U
+#define FSP_RING_SQE_FLAG_CONSTRAINED      0x00000004U
+#define FSP_RING_SQE_FLAG_CONCURRENT_WRITE 0x00000008U /* 共享 FileNode 锁放行的严格覆盖写 */
+#define FSP_RING_SQE_FLAG_WRITE_THROUGH    0x00000010U /* SL_WRITE_THROUGH 或 FO_WRITE_THROUGH (FUA) */
+#define FSP_RING_SQE_FLAG_TOP_LEVEL        0x00000020U /* 顶层 IRP (0 == FspIrpTopFlags(Irp)) */
+
+/* QueryDirectory SQE 专属标志位 */
+#define FSP_RING_QDIR_FLAG_CASE_SENSITIVE   0x00000001U
+#define FSP_RING_QDIR_FLAG_PATTERN_FILENAME 0x00000002U
 
 /* CQE 标志位 */
 #define FSP_RING_CQE_FLAG_NONE          0x00000000U
@@ -123,6 +156,16 @@ extern "C" {
      FSP_RING_DOORBELL_FLAG_CANCEL_OLDEST | FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | \
      FSP_RING_DOORBELL_FLAG_WAIT_SQ | FSP_RING_DOORBELL_FLAG_ALL_QUEUES | \
      FSP_RING_DOORBELL_FLAG_PULL_SQ)
+
+/* FSP_IOCTL_INVALIDATE_FILE_CACHE 标志位 */
+#define FSP_INVALIDATE_DATA_FLUSH       0x00000001U
+#define FSP_INVALIDATE_DATA_PURGE       0x00000002U
+#define FSP_INVALIDATE_FILE_INFO        0x00000004U
+#define FSP_INVALIDATE_DIR_INFO         0x00000008U
+#define FSP_INVALIDATE_ALL_FILES        0x00000010U
+#define FSP_INVALIDATE_VALID_FLAGS      0x0000001FU
+
+#define FSP_VOL_DIAG_SNAPSHOT_VERSION   1U
 
 /* RequestId 编码：(Epoch:16 << 48) | (QueueId:8 << 40) | (Generation:24 << 16) | (SlotIndex:16) */
 static __inline UINT64 FspRingMakeRequestId(UINT32 Epoch, UINT32 QueueId, UINT32 Generation, UINT32 SlotIndex)
@@ -158,11 +201,6 @@ static __inline UINT32 FspRingRequestIdSlot(UINT64 RequestId)
 
 /**
  * 共享内存环头：严格划分为 5 个独立 64 B Cache Line（共 320 B）以彻底消除内核写与用户写 False Sharing。
- *   CL0 [0x000..0x03F]：静态只读头 + 会话状态
- *   CL1 [0x040..0x07F]：内核写 SqTail + 内核写 KernelNeedsWakeup
- *   CL2 [0x080..0x0BF]：用户写 SqHead + 用户写 UserNeedsWakeup
- *   CL3 [0x0C0..0x0FF]：用户写 CqTail
- *   CL4 [0x100..0x13F]：内核写 CqHead
  */
 typedef __declspec(align(64)) struct _FSP_RING_QUEUE_HEADER
 {
@@ -181,7 +219,8 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE_HEADER
     UINT32 Epoch;
     volatile LONG KernelState;
     volatile LONG UserState;
-    UINT32 Reserved0[2];
+    UINT32 AuxSlotCount;
+    UINT32 AuxSlotSize;
 
     /* Cache Line 1 [0x040..0x07F] - 内核写 SqTail + KernelNeedsWakeup */
     volatile LONG SqTail;
@@ -231,6 +270,9 @@ typedef struct _FSP_RING_STATS
     UINT64 ReadRequestsRouted;
     UINT64 WriteRequestsRouted;
     UINT64 QueryInfoRequestsRouted;
+    UINT64 FlushRequestsRouted;
+    UINT64 SetInfoRequestsRouted;
+    UINT64 QueryDirRequestsRouted;
     UINT64 RingCompletions;
     UINT64 RingCancelled;
     UINT64 FallbackCount;
@@ -241,21 +283,26 @@ typedef struct _FSP_RING_STATS
     UINT64 InvalidCqeDropped;
     UINT64 UserWakeupsSignaled;
     UINT64 KernelWakeupsSignaled;
+    UINT64 ZeroMdlWriteHits;
+    UINT64 ZeroMdlWriteFallbacks;
+    UINT64 CrossQueueCqeCompletions;
     UINT64 QueueRouted[FSP_RING_MAX_QUEUES];
     UINT32 ActiveInflight;
+    UINT32 AsyncInflightPeak;
     UINT32 SmallSlotsInUse;
     UINT32 LargeSlotsInUse;
+    UINT32 AuxSlotsInUse;
     UINT32 QueueCount;
+    UINT32 Reserved0[2];
 } FSP_RING_STATS;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_STATS) == 256,
-    "FSP_RING_STATS must be exactly 256 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_STATS) == 320,
+    "FSP_RING_STATS must be exactly 320 bytes.");
 FSP_RING_STATIC_ASSERT(FSP_RING_STATS_OFFSET + sizeof(FSP_RING_STATS) <= FSP_RING_PAGE_SIZE,
     "FSP_RING_STATS must fit inside Page 0.");
 
 /**
- * 固定宽度 128 B 提交队列项（Kernel -> User）。
- * 2B 窄切仅路由 Read / Write (<= 1 MiB) / QueryInformation。
+ * 固定宽度 128 B 提交队列项（Kernel -> User，v2 6 类高频操作 + 语义透传）。
  */
 typedef struct _FSP_RING_SQE
 {
@@ -264,6 +311,9 @@ typedef struct _FSP_RING_SQE
     UINT32 Flags;
     UINT64 UserContext;
     UINT64 UserContext2;
+    UINT32 CallerPid;
+    UINT8  IoPriorityHint;
+    UINT8  ReservedHdr[3];
     union
     {
         struct
@@ -274,7 +324,7 @@ typedef struct _FSP_RING_SQE
             UINT32 DataSlotId;
             UINT32 DataSlotKind;
             UINT64 DataOffset;
-            UINT32 Reserved[16];
+            UINT32 Reserved[14];
         } Read;
         struct
         {
@@ -285,13 +335,42 @@ typedef struct _FSP_RING_SQE
             UINT32 DataSlotKind;
             UINT64 DataOffset;
             UINT32 ConstrainedIo;
-            UINT32 Reserved[15];
+            UINT32 Reserved[13];
         } Write;
         struct
         {
-            UINT32 Reserved[24];
+            UINT32 Reserved[22];
         } QueryInformation;
-        UINT8 Raw[96];
+        struct
+        {
+            UINT32 Reserved[22];
+        } FlushBuffers;
+        struct
+        {
+            UINT32 FileInformationClass;
+            UINT32 FileAttributes;
+            UINT64 SizeOrAllocation;
+            UINT64 CreationTime;
+            UINT64 LastAccessTime;
+            UINT64 LastWriteTime;
+            UINT64 ChangeTime;
+            UINT32 Reserved[10];
+        } SetInformation;
+        struct
+        {
+            UINT64 AuxOffset;
+            UINT32 AuxLength;
+            UINT32 OutputOffset;
+            UINT32 OutputLength;
+            UINT32 PatternOffset;
+            UINT32 PatternLength;
+            UINT32 MarkerOffset;
+            UINT32 MarkerLength;
+            UINT32 DataSlotId;
+            UINT32 QueryFlags;
+            UINT32 Reserved[11];
+        } QueryDirectory;
+        UINT8 Raw[88];
     } Op;
 } FSP_RING_SQE;
 
@@ -307,12 +386,20 @@ FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, UserContext) == 16,
     "FSP_RING_SQE::UserContext must be at offset 16.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, UserContext2) == 24,
     "FSP_RING_SQE::UserContext2 must be at offset 24.");
-FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op) == 32,
-    "FSP_RING_SQE::Op must be at offset 32.");
-FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.Read.DataOffset) == 56,
-    "FSP_RING_SQE::Op.Read.DataOffset must be at offset 56.");
-FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.Write.ConstrainedIo) == 64,
-    "FSP_RING_SQE::Op.Write.ConstrainedIo must be at offset 64.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, CallerPid) == 32,
+    "FSP_RING_SQE::CallerPid must be at offset 32.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, IoPriorityHint) == 36,
+    "FSP_RING_SQE::IoPriorityHint must be at offset 36.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op) == 40,
+    "FSP_RING_SQE::Op must be at offset 40.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.Read.DataOffset) == 64,
+    "FSP_RING_SQE::Op.Read.DataOffset must be at offset 64.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.Write.ConstrainedIo) == 72,
+    "FSP_RING_SQE::Op.Write.ConstrainedIo must be at offset 72.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.SetInformation.SizeOrAllocation) == 48,
+    "FSP_RING_SQE::Op.SetInformation.SizeOrAllocation must be at offset 48.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_SQE, Op.QueryDirectory.AuxOffset) == 40,
+    "FSP_RING_SQE::Op.QueryDirectory.AuxOffset must be at offset 40.");
 
 /**
  * 固定宽度 128 B 完成队列项（User -> Kernel）。
@@ -346,6 +433,20 @@ typedef struct _FSP_RING_CQE
             FSP_FSCTL_FILE_INFO FileInfo;
             UINT64 Reserved[3];
         } QueryInformation;
+        struct
+        {
+            FSP_FSCTL_FILE_INFO FileInfo;
+            UINT64 Reserved[3];
+        } FlushBuffers;
+        struct
+        {
+            FSP_FSCTL_FILE_INFO FileInfo;
+            UINT64 Reserved[3];
+        } SetInformation;
+        struct
+        {
+            UINT64 Reserved[12];
+        } QueryDirectory;
         UINT8 Raw[96];
     } Op;
 } FSP_RING_CQE;
@@ -370,6 +471,10 @@ FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_CQE, Op.Write.FileInfo) == 32,
     "FSP_RING_CQE::Op.Write.FileInfo must be at offset 32.");
 FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_CQE, Op.QueryInformation.FileInfo) == 32,
     "FSP_RING_CQE::Op.QueryInformation.FileInfo must be at offset 32.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_CQE, Op.FlushBuffers.FileInfo) == 32,
+    "FSP_RING_CQE::Op.FlushBuffers.FileInfo must be at offset 32.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_RING_CQE, Op.SetInformation.FileInfo) == 32,
+    "FSP_RING_CQE::Op.SetInformation.FileInfo must be at offset 32.");
 
 /* FSP_IOCTL_RING_QUERY_CAPS 输出 */
 typedef struct _FSP_RING_CAPS
@@ -388,12 +493,16 @@ typedef struct _FSP_RING_CAPS
     UINT32 MaxLargeSlots;
     UINT32 DefaultLargeSlots;
     UINT32 MaxPayloadSize;
+    UINT32 AuxSlotSize;
+    UINT32 MaxAuxSlots;
+    UINT32 DefaultAuxSlots;
+    UINT32 Reserved0;
 } FSP_RING_CAPS;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_CAPS) == 56,
-    "FSP_RING_CAPS must be exactly 56 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_CAPS) == 72,
+    "FSP_RING_CAPS must be exactly 72 bytes.");
 
-/* FSP_IOCTL_RING_ATTACH 输入（v1.3：内核私有 LIFO 唤醒事件，零用户态事件句柄暴露） */
+/* FSP_IOCTL_RING_ATTACH 输入（v2.0） */
 typedef struct _FSP_RING_ATTACH_IN
 {
     UINT32 Version;
@@ -402,12 +511,14 @@ typedef struct _FSP_RING_ATTACH_IN
     UINT32 SqDepth;             /* 每工作线程私有 SQ 深度 */
     UINT32 CqDepth;             /* 每工作线程私有 CQ 深度 */
     UINT32 SmallSlotCount;      /* 每工作线程 64 KiB 槽数（0 = 默认 64） */
-    UINT32 LargeSlotCount;      /* 每工作线程 1 MiB 槽数（0 = 默认 4） */
+    UINT32 LargeSlotCount;      /* 每工作线程 1 MiB 槽数（0 = 默认 4，上限 64） */
     UINT32 MaxPullBatch;        /* 单次拉取最大批条数（0 = 默认 8，1..FSP_RING_MAX_PULL_BATCH） */
+    UINT32 AuxSlotCount;        /* 每工作线程 68 KiB AuxArena 槽数（0 = 默认 4，上限 32） */
+    UINT32 Reserved0;
 } FSP_RING_ATTACH_IN;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 32,
-    "FSP_RING_ATTACH_IN must be exactly 32 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_IN) == 40,
+    "FSP_RING_ATTACH_IN must be exactly 40 bytes.");
 
 /* FSP_IOCTL_RING_ATTACH 输出 */
 typedef struct _FSP_RING_ATTACH_OUT
@@ -425,16 +536,19 @@ typedef struct _FSP_RING_ATTACH_OUT
     UINT64 CqOffset;            /* 相对每队列基址的偏移 */
     UINT64 SmallSlotsOffset;    /* 相对每队列基址的偏移 */
     UINT64 LargeSlotsOffset;    /* 相对每队列基址的偏移 */
+    UINT64 AuxSlotsOffset;      /* 相对每队列基址的偏移 */
     UINT32 SqCapacity;
     UINT32 CqCapacity;
     UINT32 SmallSlotCount;
     UINT32 SmallSlotSize;
     UINT32 LargeSlotCount;
     UINT32 LargeSlotSize;
+    UINT32 AuxSlotCount;
+    UINT32 AuxSlotSize;
 } FSP_RING_ATTACH_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_OUT) == 112,
-    "FSP_RING_ATTACH_OUT must be exactly 112 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_ATTACH_OUT) == 128,
+    "FSP_RING_ATTACH_OUT must be exactly 128 bytes.");
 
 /* FSP_IOCTL_RING_DOORBELL 输入 */
 typedef struct _FSP_RING_DOORBELL_IN
@@ -456,8 +570,8 @@ typedef struct _FSP_RING_DOORBELL_OUT
     FSP_RING_STATS Stats;
 } FSP_RING_DOORBELL_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_OUT) == 264,
-    "FSP_RING_DOORBELL_OUT must be exactly 264 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DOORBELL_OUT) == 328,
+    "FSP_RING_DOORBELL_OUT must be exactly 328 bytes.");
 
 /* FSP_IOCTL_RING_DETACH 输出 */
 typedef struct _FSP_RING_DETACH_OUT
@@ -465,8 +579,61 @@ typedef struct _FSP_RING_DETACH_OUT
     FSP_RING_STATS Stats;
 } FSP_RING_DETACH_OUT;
 
-FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DETACH_OUT) == 256,
-    "FSP_RING_DETACH_OUT must be exactly 256 bytes.");
+FSP_RING_STATIC_ASSERT(sizeof(FSP_RING_DETACH_OUT) == 320,
+    "FSP_RING_DETACH_OUT must be exactly 320 bytes.");
+
+/* FSP_IOCTL_INVALIDATE_FILE_CACHE 输入/输出 */
+typedef struct _FSP_INVALIDATE_FILE_CACHE_IN
+{
+    UINT64 UserContext;
+    UINT64 Offset;
+    UINT64 Length;
+    UINT32 Flags;
+    UINT32 Reserved0;
+} FSP_INVALIDATE_FILE_CACHE_IN;
+
+FSP_RING_STATIC_ASSERT(sizeof(FSP_INVALIDATE_FILE_CACHE_IN) == 32,
+    "FSP_INVALIDATE_FILE_CACHE_IN must be exactly 32 bytes.");
+
+typedef struct _FSP_INVALIDATE_FILE_CACHE_OUT
+{
+    UINT32 MatchedFiles;
+    UINT32 InvalidatedFiles;
+    UINT32 FlushedFiles;
+    UINT32 PurgedFiles;
+} FSP_INVALIDATE_FILE_CACHE_OUT;
+
+FSP_RING_STATIC_ASSERT(sizeof(FSP_INVALIDATE_FILE_CACHE_OUT) == 16,
+    "FSP_INVALIDATE_FILE_CACHE_OUT must be exactly 16 bytes.");
+
+/* FSP_IOCTL_VOL_DIAG_SNAPSHOT 输出（只读、零门铃唤醒） */
+typedef struct _FSP_VOL_DIAG_SNAPSHOT
+{
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 RingAttached;
+    LONG   RingKernelState;
+    UINT64 RequestLookasideHits;
+    UINT64 RequestLookasideMisses;
+    UINT64 FastIoLookasideHits;
+    UINT64 FastIoLookasideMisses;
+    UINT64 ConcurrentWriteHits;
+    UINT64 ConcurrentWriteExclusiveFallbacks;
+    UINT64 StandbyEvicted;
+    UINT64 StandbySkipped;
+    UINT64 ZeroMdlWriteHits;
+    UINT64 ZeroMdlWriteFallbacks;
+    UINT64 InvalidatedFiles;
+    UINT64 FsctlForwarded;
+    UINT64 AsyncInflightPeak;
+    UINT64 Reserved0[3];
+    FSP_RING_STATS RingStats;
+} FSP_VOL_DIAG_SNAPSHOT;
+
+FSP_RING_STATIC_ASSERT(sizeof(FSP_VOL_DIAG_SNAPSHOT) == 464,
+    "FSP_VOL_DIAG_SNAPSHOT must be exactly 464 bytes.");
+FSP_RING_STATIC_ASSERT(offsetof(FSP_VOL_DIAG_SNAPSHOT, RingStats) == 144,
+    "FSP_VOL_DIAG_SNAPSHOT::RingStats must be at offset 144.");
 
 #pragma warning(pop)
 

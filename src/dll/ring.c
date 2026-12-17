@@ -1,13 +1,36 @@
 /**
  * @file dll/ring.c
  *
- * [长期有效] FSP-Ring v1.3 用户态混合 Pull 客户端（共享 SQ 批量拉取 + 每工作线程独立 CQ/Slot + LIFO 热工作线程唤醒）。
+ * [长期有效] FSP-Ring v2 (0x00020000) 用户态客户端：
+ *   - 共享 SQ 批量拉取 + 每工作线程独立 CQ/Slot/AuxArena + LIFO 热工作线程唤醒；
+ *   - 完整支持 6 类操作（Read / Write / QueryInformation / FlushBuffers / SetInformation / QueryDirectory）；
+ *   - 支持真异步乱序跨队列完成（AsyncHandler + FspRingCompleteAsync / FspRingSubmitCqesAsync）；
+ *   - 暴露 FspRingGetCurrentSqeInfo、FspFileSystemInvalidateFileCache 与 FspFileSystemGetVolDiagSnapshot。
  * 遵循 WinFsp DLL 零 CRT 规范（仅用 MemAlloc/MemFree/Win32 API，单函数栈 < 4 KiB）。
  */
 
 #include <dll/library.h>
 
 #define FSP_RING_USER_CQ_BATCH_FLUSH    32U
+
+/* 线程局部当前 SQE 语义指针（零 CRT，基于 InitOnce + TlsAlloc） */
+static INIT_ONCE g_FspRingSqeTlsOnce = INIT_ONCE_STATIC_INIT;
+static DWORD g_FspRingSqeTlsIndex = TLS_OUT_OF_INDEXES;
+
+static BOOL CALLBACK FspRingInitSqeTls(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
+{
+    (VOID)InitOnce;
+    (VOID)Parameter;
+    (VOID)Context;
+    g_FspRingSqeTlsIndex = TlsAlloc();
+    return TRUE;
+}
+
+static inline DWORD FspRingGetSqeTlsIndex(VOID)
+{
+    InitOnceExecuteOnce(&g_FspRingSqeTlsOnce, FspRingInitSqeTls, 0, 0);
+    return g_FspRingSqeTlsIndex;
+}
 
 typedef __declspec(align(64)) struct _FSP_RING_USER_QUEUE
 {
@@ -16,6 +39,7 @@ typedef __declspec(align(64)) struct _FSP_RING_USER_QUEUE
     UINT32 Pad0;
 
     HANDLE PumpThread;
+    SRWLOCK CqWriteLock;
 
     UINT64 QueueBaseOffset;
     UINT64 QueueEndOffset;
@@ -45,6 +69,9 @@ struct _FSP_RING_CLIENT
     const FSP_RING_STATS *SharedStats;
     BOOLEAN NeedGuard;
     BOOLEAN Attached;
+
+    FSP_RING_ASYNC_HANDLER AsyncHandler;
+    PVOID AsyncHandlerContext;
 
     volatile LONG StopRequested;
     volatile LONG FaultInjectBadCqe;
@@ -121,13 +148,24 @@ static inline NTSTATUS FspRingFastDoorbellCall(
     return STATUS_SUCCESS;
 }
 
+static inline VOID FspRingPublishSqHead(FSP_RING_USER_QUEUE *Queue)
+{
+    WriteRelease(&Queue->Header->SqHead, (LONG)Queue->LocalSqHead);
+}
+
+static inline VOID FspRingPublishCqTail(FSP_RING_USER_QUEUE *Queue)
+{
+    WriteRelease(&Queue->Header->CqTail, (LONG)Queue->LocalCqTail);
+}
+
 static inline VOID FspRingPublishCursors(FSP_RING_USER_QUEUE *Queue)
 {
     WriteRelease(&Queue->Header->SqHead, (LONG)Queue->LocalSqHead);
     WriteRelease(&Queue->Header->CqTail, (LONG)Queue->LocalCqTail);
 }
 
-static BOOLEAN FspRingEnsureCqSpace(FSP_RING_USER_QUEUE *Queue, UINT32 Needed)
+/* 必须在未持有或仅由单线程调用时确保 CQ 空间（异步模式由调用方在 CqWriteLock 下调用，需要冲刷时释放锁后再重检） */
+static BOOLEAN FspRingEnsureCqSpaceLocked(FSP_RING_USER_QUEUE *Queue, UINT32 Needed, BOOLEAN LockHeld)
 {
     FSP_RING_CLIENT *Client = Queue->Client;
 
@@ -143,12 +181,18 @@ static BOOLEAN FspRingEnsureCqSpace(FSP_RING_USER_QUEUE *Queue, UINT32 Needed)
             FSP_RING_STATE_DETACHED == ReadAcquire(&Queue->Header->KernelState))
             return FALSE;
 
-        /* 同步内联冲刷已有 CQE 以腾出 CQ 空间 */
-        FspRingPublishCursors(Queue);
+        FspRingPublishCqTail(Queue);
+        if (LockHeld)
+            ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+
         NTSTATUS St = FspRingFastDoorbellCall(
             Client->VolumeHandle,
             Queue->QueueId,
             FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
+
+        if (LockHeld)
+            AcquireSRWLockExclusive(&Queue->CqWriteLock);
+
         if (!NT_SUCCESS(St))
             return FALSE;
     }
@@ -170,12 +214,17 @@ static VOID FspRingInjectBadCqesOnce(FSP_RING_USER_QUEUE *Queue, const FSP_RING_
     if (0 != InterlockedCompareExchange(&Client->FaultInjectedDone, 1, 0))
         return;
 
-    /* 先同步刷出正常 CQE 使其完成，再注入 5 类坏 CQE 精确验证内核丢弃计数 */
+    AcquireSRWLockExclusive(&Queue->CqWriteLock);
     FspRingPublishCursors(Queue);
+    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
     (VOID)FspRingFastDoorbellCall(Client->VolumeHandle, Queue->QueueId, FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
 
-    if (!FspRingEnsureCqSpace(Queue, 5))
+    AcquireSRWLockExclusive(&Queue->CqWriteLock);
+    if (!FspRingEnsureCqSpaceLocked(Queue, 5, TRUE))
+    {
+        ReleaseSRWLockExclusive(&Queue->CqWriteLock);
         return;
+    }
 
     UINT32 origEpoch = FspRingRequestIdEpoch(ValidCqe->RequestId);
     UINT32 origQueue = FspRingRequestIdQueue(ValidCqe->RequestId);
@@ -209,6 +258,7 @@ static VOID FspRingInjectBadCqesOnce(FSP_RING_USER_QUEUE *Queue, const FSP_RING_
     FspRingPushCqe(Queue, &Bad);
 
     FspRingPublishCursors(Queue);
+    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
     (VOID)FspRingFastDoorbellCall(Client->VolumeHandle, Queue->QueueId, FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
 }
 
@@ -220,6 +270,36 @@ static inline PVOID FspRingResolveFileContext(
         return (PVOID)FullCtx;
     return (PVOID)(FileSystem->UmFileContextIsUserContext2 ?
         FullCtx->UserContext2 : FullCtx->UserContext);
+}
+
+static NTSTATUS FspRingQueryDirByName(
+    FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileContext,
+    PWSTR FileName,
+    PVOID Buffer,
+    ULONG Length,
+    PULONG PBytesTransferred)
+{
+    union
+    {
+        FSP_FSCTL_DIR_INFO V;
+        UINT8 B[sizeof(FSP_FSCTL_DIR_INFO) + 255 * sizeof(WCHAR)];
+    } DirInfoBuf;
+    FSP_FSCTL_DIR_INFO *DirInfo = &DirInfoBuf.V;
+
+    memset(DirInfo, 0, sizeof(*DirInfo));
+    NTSTATUS Result = FileSystem->Interface->GetDirInfoByName(FileSystem, FileContext, FileName, DirInfo);
+    if (NT_SUCCESS(Result))
+    {
+        if (FspFileSystemAddDirInfo(DirInfo, Buffer, Length, PBytesTransferred))
+            FspFileSystemAddDirInfo(0, Buffer, Length, PBytesTransferred);
+    }
+    else if (STATUS_OBJECT_NAME_NOT_FOUND == Result)
+    {
+        Result = STATUS_SUCCESS;
+        FspFileSystemAddDirInfo(0, Buffer, Length, PBytesTransferred);
+    }
+    return Result;
 }
 
 static VOID FspRingExecuteSqeBody(
@@ -243,8 +323,7 @@ static VOID FspRingExecuteSqeBody(
         UINT64 Off = Sqe->Op.Read.DataOffset;
         if (0 == FileSystem->Interface->Read)
             Status = STATUS_INVALID_DEVICE_REQUEST;
-        else if (0 < Len && (Off < Queue->QueueBaseOffset || Off > Queue->QueueEndOffset ||
-                             Len > Queue->QueueEndOffset - Off))
+        else if (0 < Len && (Off > Client->SectionSize || Len > Client->SectionSize - Off))
             Status = STATUS_INVALID_PARAMETER;
         else
         {
@@ -269,8 +348,7 @@ static VOID FspRingExecuteSqeBody(
         UINT64 Off = Sqe->Op.Write.DataOffset;
         if (0 == FileSystem->Interface->Write)
             Status = STATUS_INVALID_DEVICE_REQUEST;
-        else if (0 < Len && (Off < Queue->QueueBaseOffset || Off > Queue->QueueEndOffset ||
-                             Len > Queue->QueueEndOffset - Off))
+        else if (0 < Len && (Off > Client->SectionSize || Len > Client->SectionSize - Off))
             Status = STATUS_INVALID_PARAMETER;
         else
         {
@@ -305,6 +383,116 @@ static VOID FspRingExecuteSqeBody(
                 &OutCqe->Op.QueryInformation.FileInfo);
             if (NT_SUCCESS(Status))
                 OutCqe->Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+        }
+    }
+    else if (FspFsctlTransactFlushBuffersKind == Sqe->Kind)
+    {
+        if (0 == FileSystem->Interface->Flush)
+            Status = STATUS_INVALID_DEVICE_REQUEST;
+        else
+        {
+            PVOID FlushCtx = (0 == Sqe->UserContext && 0 == Sqe->UserContext2) ? 0 : FileContext;
+            Status = FileSystem->Interface->Flush(
+                FileSystem,
+                FlushCtx,
+                &OutCqe->Op.FlushBuffers.FileInfo);
+            if (NT_SUCCESS(Status) && 0 != FlushCtx)
+                OutCqe->Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+        }
+    }
+    else if (FspFsctlTransactSetInformationKind == Sqe->Kind)
+    {
+        switch (Sqe->Op.SetInformation.FileInformationClass)
+        {
+        case 4/*FileBasicInformation*/:
+            if (0 != FileSystem->Interface->SetBasicInfo)
+            {
+                Status = FileSystem->Interface->SetBasicInfo(
+                    FileSystem,
+                    FileContext,
+                    Sqe->Op.SetInformation.FileAttributes,
+                    Sqe->Op.SetInformation.CreationTime,
+                    Sqe->Op.SetInformation.LastAccessTime,
+                    Sqe->Op.SetInformation.LastWriteTime,
+                    Sqe->Op.SetInformation.ChangeTime,
+                    &OutCqe->Op.SetInformation.FileInfo);
+                if (NT_SUCCESS(Status))
+                    OutCqe->Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+            }
+            break;
+        case 19/*FileAllocationInformation*/:
+            if (0 != FileSystem->Interface->SetFileSize)
+            {
+                Status = FileSystem->Interface->SetFileSize(
+                    FileSystem,
+                    FileContext,
+                    Sqe->Op.SetInformation.SizeOrAllocation,
+                    TRUE,
+                    &OutCqe->Op.SetInformation.FileInfo);
+                if (NT_SUCCESS(Status))
+                    OutCqe->Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+            }
+            break;
+        case 20/*FileEndOfFileInformation*/:
+            if (0 != FileSystem->Interface->SetFileSize)
+            {
+                Status = FileSystem->Interface->SetFileSize(
+                    FileSystem,
+                    FileContext,
+                    Sqe->Op.SetInformation.SizeOrAllocation,
+                    FALSE,
+                    &OutCqe->Op.SetInformation.FileInfo);
+                if (NT_SUCCESS(Status))
+                    OutCqe->Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+            }
+            break;
+        default:
+            Status = STATUS_INVALID_DEVICE_REQUEST;
+            break;
+        }
+    }
+    else if (FspFsctlTransactQueryDirectoryKind == Sqe->Kind)
+    {
+        UINT64 AuxOff = Sqe->Op.QueryDirectory.AuxOffset;
+        UINT32 AuxLen = Sqe->Op.QueryDirectory.AuxLength;
+        UINT32 OutOff = Sqe->Op.QueryDirectory.OutputOffset;
+        UINT32 OutLen = Sqe->Op.QueryDirectory.OutputLength;
+        UINT32 PatOff = Sqe->Op.QueryDirectory.PatternOffset;
+        UINT32 PatLen = Sqe->Op.QueryDirectory.PatternLength;
+        UINT32 MrkOff = Sqe->Op.QueryDirectory.MarkerOffset;
+        UINT32 MrkLen = Sqe->Op.QueryDirectory.MarkerLength;
+
+        if (0 == FileSystem->Interface->ReadDirectory)
+            Status = STATUS_INVALID_DEVICE_REQUEST;
+        else if (AuxOff > Client->SectionSize || AuxLen > Client->SectionSize - AuxOff ||
+                 OutOff > AuxLen || OutLen > AuxLen - OutOff ||
+                 PatOff > AuxLen || PatLen > AuxLen - PatOff ||
+                 MrkOff > AuxLen || MrkLen > AuxLen - MrkOff)
+            Status = STATUS_INVALID_PARAMETER;
+        else
+        {
+            UINT8 *AuxBase = Client->UserMapping + AuxOff;
+            PWSTR Pattern = (0 < PatLen) ? (PWSTR)(AuxBase + PatOff) : 0;
+            PWSTR Marker = (0 < MrkLen) ? (PWSTR)(AuxBase + MrkOff) : 0;
+            PVOID OutBuf = (PVOID)(AuxBase + OutOff);
+
+            if (0 != FileSystem->Interface->GetDirInfoByName &&
+                0 != Pattern &&
+                0 != (Sqe->Op.QueryDirectory.QueryFlags & FSP_RING_QDIR_FLAG_PATTERN_FILENAME))
+            {
+                Status = FspRingQueryDirByName(
+                    FileSystem, FileContext, Pattern, OutBuf, OutLen, &BytesTransferred);
+            }
+            else
+            {
+                Status = FileSystem->Interface->ReadDirectory(
+                    FileSystem, FileContext, Pattern, Marker, OutBuf, OutLen, &BytesTransferred);
+            }
+            if (NT_SUCCESS(Status))
+            {
+                OutCqe->BytesTransferred = BytesTransferred;
+                OutCqe->IoStatus.Information = BytesTransferred;
+            }
         }
     }
 
@@ -346,14 +534,110 @@ static inline VOID FspRingExecuteSqe(
     const FSP_RING_SQE *Sqe,
     FSP_RING_CQE *OutCqe)
 {
+    FSP_RING_SQE_INFO Info;
+    DWORD TlsIdx = FspRingGetSqeTlsIndex();
+
     memset(OutCqe, 0, sizeof(*OutCqe));
     OutCqe->RequestId = Sqe->RequestId;
     OutCqe->Kind = Sqe->Kind;
+
+    Info.RequestId = Sqe->RequestId;
+    Info.QueueId = Queue->QueueId;
+    Info.Kind = Sqe->Kind;
+    Info.Flags = Sqe->Flags;
+    Info.CallerPid = Sqe->CallerPid;
+    Info.IoPriorityHint = Sqe->IoPriorityHint;
+    Info.Reserved0[0] = Info.Reserved0[1] = Info.Reserved0[2] = 0;
+
+    if (TLS_OUT_OF_INDEXES != TlsIdx)
+        TlsSetValue(TlsIdx, &Info);
 
     if (!Queue->Client->NeedGuard)
         FspRingExecuteSqeBody(Queue, Sqe, OutCqe);
     else
         FspRingExecuteSqeGuarded(Queue, Sqe, OutCqe);
+
+    if (TLS_OUT_OF_INDEXES != TlsIdx)
+        TlsSetValue(TlsIdx, 0);
+}
+
+static BOOLEAN FspRingTryDispatchAsync(
+    FSP_RING_USER_QUEUE *Queue,
+    const FSP_RING_SQE *Sqe)
+{
+    FSP_RING_CLIENT *Client = Queue->Client;
+    if (0 == Client->AsyncHandler)
+        return FALSE;
+
+    FSP_FILE_SYSTEM *FileSystem = Client->FileSystem;
+    FSP_FSCTL_TRANSACT_FULL_CONTEXT FullCtx;
+    FullCtx.UserContext = Sqe->UserContext;
+    FullCtx.UserContext2 = Sqe->UserContext2;
+
+    FSP_RING_ASYNC_CONTEXT Ctx;
+    memset(&Ctx, 0, sizeof(Ctx));
+    Ctx.Client = Client;
+    Ctx.RequestId = Sqe->RequestId;
+    Ctx.QueueId = Queue->QueueId;
+    Ctx.Kind = Sqe->Kind;
+    Ctx.Flags = Sqe->Flags;
+    Ctx.CallerPid = Sqe->CallerPid;
+    Ctx.IoPriorityHint = Sqe->IoPriorityHint;
+    Ctx.FileContext = (0 == Sqe->UserContext && 0 == Sqe->UserContext2) ?
+        0 : FspRingResolveFileContext(FileSystem, &FullCtx);
+
+    if (FspFsctlTransactReadKind == Sqe->Kind)
+    {
+        UINT32 Len = Sqe->Op.Read.Length;
+        UINT64 Off = Sqe->Op.Read.DataOffset;
+        if (0 < Len && Off <= Client->SectionSize && Len <= Client->SectionSize - Off)
+            Ctx.DataBuffer = Client->UserMapping + Off;
+        Ctx.Offset = Sqe->Op.Read.Offset;
+        Ctx.Length = Len;
+        Ctx.Key = Sqe->Op.Read.Key;
+    }
+    else if (FspFsctlTransactWriteKind == Sqe->Kind)
+    {
+        UINT32 Len = Sqe->Op.Write.Length;
+        UINT64 Off = Sqe->Op.Write.DataOffset;
+        if (0 < Len && Off <= Client->SectionSize && Len <= Client->SectionSize - Off)
+            Ctx.DataBuffer = Client->UserMapping + Off;
+        Ctx.Offset = Sqe->Op.Write.Offset;
+        Ctx.Length = Len;
+        Ctx.Key = Sqe->Op.Write.Key;
+        Ctx.ConstrainedIo = Sqe->Op.Write.ConstrainedIo;
+    }
+    else if (FspFsctlTransactSetInformationKind == Sqe->Kind)
+    {
+        Ctx.FileInformationClass = Sqe->Op.SetInformation.FileInformationClass;
+        Ctx.Offset = Sqe->Op.SetInformation.SizeOrAllocation;
+    }
+    else if (FspFsctlTransactQueryDirectoryKind == Sqe->Kind)
+    {
+        UINT64 AuxOff = Sqe->Op.QueryDirectory.AuxOffset;
+        UINT32 AuxLen = Sqe->Op.QueryDirectory.AuxLength;
+        if (AuxOff <= Client->SectionSize && AuxLen <= Client->SectionSize - AuxOff)
+        {
+            UINT8 *AuxBase = Client->UserMapping + AuxOff;
+            if (Sqe->Op.QueryDirectory.OutputOffset <= AuxLen &&
+                Sqe->Op.QueryDirectory.OutputLength <= AuxLen - Sqe->Op.QueryDirectory.OutputOffset)
+            {
+                Ctx.DataBuffer = AuxBase + Sqe->Op.QueryDirectory.OutputOffset;
+                Ctx.Length = Sqe->Op.QueryDirectory.OutputLength;
+            }
+            if (0 < Sqe->Op.QueryDirectory.PatternLength &&
+                Sqe->Op.QueryDirectory.PatternOffset <= AuxLen &&
+                Sqe->Op.QueryDirectory.PatternLength <= AuxLen - Sqe->Op.QueryDirectory.PatternOffset)
+                Ctx.Pattern = (PWSTR)(AuxBase + Sqe->Op.QueryDirectory.PatternOffset);
+            if (0 < Sqe->Op.QueryDirectory.MarkerLength &&
+                Sqe->Op.QueryDirectory.MarkerOffset <= AuxLen &&
+                Sqe->Op.QueryDirectory.MarkerLength <= AuxLen - Sqe->Op.QueryDirectory.MarkerOffset)
+                Ctx.Marker = (PWSTR)(AuxBase + Sqe->Op.QueryDirectory.MarkerOffset);
+            Ctx.QueryFlags = Sqe->Op.QueryDirectory.QueryFlags;
+        }
+    }
+
+    return Client->AsyncHandler(Client, Sqe, &Ctx, Client->AsyncHandlerContext);
 }
 
 static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
@@ -377,19 +661,31 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
             for (UINT32 i = 0; i < avail; i++)
             {
                 FSP_RING_SQE LocalSqe;
-                FSP_RING_CQE LocalCqe;
                 UINT32 sqIdx = Queue->LocalSqHead & Client->SqMask;
 
                 memcpy(&LocalSqe, &Queue->SqEntries[sqIdx], sizeof(LocalSqe));
                 Queue->LocalSqHead++;
 
+                /* 真异步模式：先推进 SqHead 交回槽位给内核继续发包，由 AsyncHandler 接管后任意线程乱序完成 */
+                if (0 != Client->AsyncHandler)
+                {
+                    FspRingPublishSqHead(Queue);
+                    if (FspRingTryDispatchAsync(Queue, &LocalSqe))
+                        continue;
+                }
+
+                FSP_RING_CQE LocalCqe;
                 FspRingExecuteSqe(Queue, &LocalSqe, &LocalCqe);
 
-                if (!FspRingEnsureCqSpace(Queue, 1))
+                AcquireSRWLockExclusive(&Queue->CqWriteLock);
+                if (!FspRingEnsureCqSpaceLocked(Queue, 1, TRUE))
+                {
+                    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
                     goto exit_loop;
-
+                }
                 FspRingPushCqe(Queue, &LocalCqe);
                 Unflushed++;
+                ReleaseSRWLockExclusive(&Queue->CqWriteLock);
 
                 if (0 != Client->FaultInjectBadCqe && 0 == Client->FaultInjectedDone)
                 {
@@ -398,8 +694,9 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 }
                 else if (Unflushed >= FSP_RING_USER_CQ_BATCH_FLUSH && (i + 1U) < avail)
                 {
-                    /* 批次过长时中途冲刷一次 CQ 释放槽位与降低尾延迟，不进入睡眠 */
+                    AcquireSRWLockExclusive(&Queue->CqWriteLock);
                     FspRingPublishCursors(Queue);
+                    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
                     NTSTATUS MidSt = FspRingFastDoorbellCall(
                         Client->VolumeHandle,
                         Queue->QueueId,
@@ -410,25 +707,29 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 }
             }
 
-            /* 一次性发布本批 SqHead + CqTail（消除逐条 SQE 的跨核 Cache Line 乒乓） */
+            AcquireSRWLockExclusive(&Queue->CqWriteLock);
             FspRingPublishCursors(Queue);
+            ReleaseSRWLockExclusive(&Queue->CqWriteLock);
 
-            /* 若停机中或故障态，仅冲刷 CQE 不等待 */
             BOOLEAN Stopping =
                 (0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0)) ||
                 (FSP_RING_STATE_ACTIVE != ReadAcquire(&Queue->Header->KernelState));
 
-            UINT32 DoorbellFlags = FSP_RING_DOORBELL_FLAG_DRAIN_CQ;
+            UINT32 DoorbellFlags = 0;
+            if (0 < Unflushed || 0 != Client->AsyncHandler)
+                DoorbellFlags |= FSP_RING_DOORBELL_FLAG_DRAIN_CQ;
             if (!Stopping)
                 DoorbellFlags |= FSP_RING_DOORBELL_FLAG_WAIT_SQ;
 
-            /* 单次 FastIo 合并：同步内联完成本批所有客户端 IRP + 复检新 SQE + 仅真正为空时睡眠 */
-            NTSTATUS St = FspRingFastDoorbellCall(
-                Client->VolumeHandle,
-                Queue->QueueId,
-                DoorbellFlags);
-            if (!NT_SUCCESS(St))
-                goto exit_loop;
+            if (0 != DoorbellFlags)
+            {
+                NTSTATUS St = FspRingFastDoorbellCall(
+                    Client->VolumeHandle,
+                    Queue->QueueId,
+                    DoorbellFlags);
+                if (!NT_SUCCESS(St))
+                    goto exit_loop;
+            }
 
             continue;
         }
@@ -436,14 +737,12 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
         if (0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0) ||
             FSP_RING_STATE_ACTIVE != ReadAcquire(&Queue->Header->KernelState))
         {
-            /* 退出前做最后一次已交付 SQE 检查，避免 BEGIN_DRAIN 与最后一条 SQE 竞争 */
             if (Queue->LocalSqHead != (UINT32)ReadAcquire(&Queue->Header->SqTail) &&
                 FSP_RING_STATE_FAULTED != ReadAcquire(&Queue->Header->KernelState))
                 continue;
             break;
         }
 
-        /* 空闲态：直接经 FastIo WAIT_SQ 阻塞等待新 SQE（零自旋、零多余事件系统调用） */
         NTSTATUS WaitSt = FspRingFastDoorbellCall(
             Client->VolumeHandle,
             Queue->QueueId,
@@ -454,12 +753,13 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
 
 exit_loop:
     InterlockedExchange(&Queue->Header->UserState, FSP_RING_USER_STOPPING);
+    AcquireSRWLockExclusive(&Queue->CqWriteLock);
     FspRingPublishCursors(Queue);
+    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
     (VOID)FspRingFastDoorbellCall(
         Client->VolumeHandle,
         Queue->QueueId,
         FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
-    /* RING2D-07：若非正常停机导致单泵提前退出，立即通知其余工作线程排空，避免会话静默半瘫 */
     if (0 == InterlockedCompareExchange(&Client->StopRequested, 0, 0) &&
         FSP_RING_STATE_ACTIVE == ReadAcquire(&Queue->Header->KernelState))
     {
@@ -530,6 +830,7 @@ FSP_API NTSTATUS FspRingClientCreate(
     {
         Client->Queues[q].Client = Client;
         Client->Queues[q].QueueId = q;
+        InitializeSRWLock(&Client->Queues[q].CqWriteLock);
     }
 
     In.Version = FSP_RING_PROTOCOL_VERSION;
@@ -540,9 +841,15 @@ FSP_API NTSTATUS FspRingClientCreate(
     In.SmallSlotCount = (0 != Config) ? Config->SmallSlotCount : 0;
     In.LargeSlotCount = (0 != Config) ? Config->LargeSlotCount : 0;
     In.MaxPullBatch = (0 != Config) ? Config->MaxPullBatch : 0;
+    In.AuxSlotCount = (0 != Config) ? Config->AuxSlotCount : 0;
+    In.Reserved0 = 0;
 
     if (0 != Config)
+    {
         Client->FaultInjectBadCqe = (LONG)Config->FaultInjectBadCqe;
+        Client->AsyncHandler = Config->AsyncHandler;
+        Client->AsyncHandlerContext = Config->AsyncHandlerContext;
+    }
 
     DWORD Bytes = 0;
     NTSTATUS Status = FspRingDeviceIoControlSync(
@@ -608,7 +915,6 @@ FSP_API NTSTATUS FspRingClientStart(FSP_RING_CLIENT *Client)
             return STATUS_INVALID_PARAMETER;
     }
 
-    /* 在 Start 时一次性采样 OperationGuard 策略，热路径零重复分支判断 */
     Client->NeedGuard =
         (FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE != Client->FileSystem->OpGuardStrategy) ||
         (FspFileSystemOpEnter != Client->FileSystem->EnterOperation);
@@ -638,8 +944,6 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
 
     if (Client->Attached)
     {
-        /* 两阶段优雅停机（RINGPOC-04）：
-         * 阶段 1：通知内核置 DRAINING、同步全队列 SqLock 停新发布并唤醒全部 WAIT_SQ 用户泵，不解映射。 */
         FSP_RING_DOORBELL_IN DrainIn;
         DrainIn.Flags = FSP_RING_DOORBELL_FLAG_BEGIN_DRAIN | FSP_RING_DOORBELL_FLAG_ALL_QUEUES;
         DrainIn.QueueId = FSP_RING_QUEUE_ALL;
@@ -667,7 +971,6 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
         }
     }
 
-    /* 阶段 2：所有用户泵已彻底退出不再访问共享视图，安全执行 DETACH */
     NTSTATUS Status = STATUS_SUCCESS;
     if (Client->Attached)
     {
@@ -751,4 +1054,119 @@ FSP_API NTSTATUS FspRingClientGetStats(FSP_RING_CLIENT *Client, FSP_RING_STATS *
     if (NT_SUCCESS(Status) && Bytes >= sizeof(Out))
         memcpy(Stats, &Out.Stats, sizeof(*Stats));
     return Status;
+}
+
+FSP_API NTSTATUS FspRingSubmitCqesAsync(
+    FSP_RING_CLIENT *Client,
+    UINT32 CqeQueueId,
+    const FSP_RING_CQE *Cqes,
+    UINT32 Count,
+    BOOLEAN FlushDoorbell)
+{
+    if (0 == Client || !Client->Attached || 0 == Cqes || 0 == Count || CqeQueueId >= Client->QueueCount)
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_RING_USER_QUEUE *Queue = &Client->Queues[CqeQueueId];
+
+    AcquireSRWLockExclusive(&Queue->CqWriteLock);
+    if (0 == Queue->Header || 0 == Queue->CqEntries)
+    {
+        ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    UINT32 Done = 0;
+    while (Done < Count)
+    {
+        UINT32 Chunk = Count - Done;
+        if (Chunk > Client->CqCapacity)
+            Chunk = Client->CqCapacity;
+
+        if (!FspRingEnsureCqSpaceLocked(Queue, Chunk, TRUE))
+        {
+            ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+            return STATUS_CANCELLED;
+        }
+
+        for (UINT32 i = 0; i < Chunk; i++)
+            FspRingPushCqe(Queue, &Cqes[Done + i]);
+        Done += Chunk;
+        FspRingPublishCqTail(Queue);
+    }
+
+    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+
+    if (FlushDoorbell)
+    {
+        return FspRingFastDoorbellCall(
+            Client->VolumeHandle,
+            CqeQueueId,
+            FSP_RING_DOORBELL_FLAG_DRAIN_CQ);
+    }
+    return STATUS_SUCCESS;
+}
+
+FSP_API NTSTATUS FspRingCompleteAsync(
+    FSP_RING_CLIENT *Client,
+    UINT32 CqeQueueId,
+    const FSP_RING_CQE *Cqe,
+    BOOLEAN FlushDoorbell)
+{
+    return FspRingSubmitCqesAsync(Client, CqeQueueId, Cqe, 1, FlushDoorbell);
+}
+
+FSP_API BOOLEAN FspRingGetCurrentSqeInfo(FSP_RING_SQE_INFO *OutInfo)
+{
+    if (0 == OutInfo)
+        return FALSE;
+
+    DWORD TlsIdx = FspRingGetSqeTlsIndex();
+    if (TLS_OUT_OF_INDEXES == TlsIdx)
+        return FALSE;
+
+    const FSP_RING_SQE_INFO *Info = (const FSP_RING_SQE_INFO *)TlsGetValue(TlsIdx);
+    if (0 == Info)
+        return FALSE;
+
+    memcpy(OutInfo, Info, sizeof(*OutInfo));
+    return TRUE;
+}
+
+FSP_API NTSTATUS FspFileSystemInvalidateFileCache(
+    FSP_FILE_SYSTEM *FileSystem,
+    const FSP_INVALIDATE_FILE_CACHE_IN *In,
+    FSP_INVALIDATE_FILE_CACHE_OUT *Out)
+{
+    if (0 == FileSystem || 0 == In || INVALID_HANDLE_VALUE == FileSystem->VolumeHandle || 0 == FileSystem->VolumeHandle)
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_INVALIDATE_FILE_CACHE_OUT LocalOut;
+    memset(&LocalOut, 0, sizeof(LocalOut));
+    DWORD Bytes = 0;
+
+    NTSTATUS Status = FspRingDeviceIoControlSync(
+        FileSystem->VolumeHandle,
+        FSP_IOCTL_INVALIDATE_FILE_CACHE,
+        (PVOID)In, sizeof(*In),
+        &LocalOut, sizeof(LocalOut),
+        &Bytes);
+    if (NT_SUCCESS(Status) && 0 != Out && Bytes >= sizeof(LocalOut))
+        memcpy(Out, &LocalOut, sizeof(*Out));
+    return Status;
+}
+
+FSP_API NTSTATUS FspFileSystemGetVolDiagSnapshot(
+    FSP_FILE_SYSTEM *FileSystem,
+    FSP_VOL_DIAG_SNAPSHOT *Snapshot)
+{
+    if (0 == FileSystem || 0 == Snapshot || INVALID_HANDLE_VALUE == FileSystem->VolumeHandle || 0 == FileSystem->VolumeHandle)
+        return STATUS_INVALID_PARAMETER;
+
+    DWORD Bytes = 0;
+    return FspRingDeviceIoControlSync(
+        FileSystem->VolumeHandle,
+        FSP_IOCTL_VOL_DIAG_SNAPSHOT,
+        0, 0,
+        Snapshot, sizeof(*Snapshot),
+        &Bytes);
 }

@@ -21,6 +21,32 @@
 
 #include <sys/driver.h>
 
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA)
+typedef struct _DUPLICATE_EXTENTS_DATA
+{
+    HANDLE FileHandle;
+    LARGE_INTEGER SourceFileOffset;
+    LARGE_INTEGER TargetFileOffset;
+    LARGE_INTEGER ByteCount;
+} DUPLICATE_EXTENTS_DATA, *PDUPLICATE_EXTENTS_DATA;
+#endif
+
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 229, METHOD_BUFFERED, FILE_WRITE_DATA)
+typedef struct _DUPLICATE_EXTENTS_DATA_EX
+{
+    SIZE_T Size;
+    HANDLE FileHandle;
+    LARGE_INTEGER SourceFileOffset;
+    LARGE_INTEGER TargetFileOffset;
+    LARGE_INTEGER ByteCount;
+    ULONG Flags;
+} DUPLICATE_EXTENTS_DATA_EX, *PDUPLICATE_EXTENTS_DATA_EX;
+#endif
+
 static NTSTATUS FspFsctlFileSystemControl(
     PDEVICE_OBJECT FsctlDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static NTSTATUS FspFsvolFileSystemControlReparsePoint(
@@ -29,6 +55,23 @@ static NTSTATUS FspFsvolFileSystemControlReparsePoint(
 static NTSTATUS FspFsvolFileSystemControlReparsePointComplete(
     PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response,
     BOOLEAN IsWrite);
+static NTSTATUS FspFsvolFileSystemControlDuplicateExtents(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
+    BOOLEAN IsEx);
+static NTSTATUS FspFsvolFileSystemControlDuplicateExtentsComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response);
+static NTSTATUS FspFsvolFileSystemControlSetSparse(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
+static NTSTATUS FspFsvolFileSystemControlSetSparseComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response);
+static NTSTATUS FspFsvolFileSystemControlSetZeroData(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
+static NTSTATUS FspFsvolFileSystemControlSetZeroDataComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response);
+static NTSTATUS FspFsvolFileSystemControlQueryAllocatedRanges(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
+static NTSTATUS FspFsvolFileSystemControlQueryAllocatedRangesComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response);
 static NTSTATUS FspFsvolFileSystemControlOplock(
     PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp);
 static IO_COMPLETION_ROUTINE FspFsvolFileSystemControlOplockCompletion;
@@ -49,6 +92,14 @@ FSP_DRIVER_DISPATCH FspFileSystemControl;
 #pragma alloc_text(PAGE, FspFsctlFileSystemControl)
 #pragma alloc_text(PAGE, FspFsvolFileSystemControlReparsePoint)
 #pragma alloc_text(PAGE, FspFsvolFileSystemControlReparsePointComplete)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlDuplicateExtents)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlDuplicateExtentsComplete)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlSetSparse)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlSetSparseComplete)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlSetZeroData)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlSetZeroDataComplete)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlQueryAllocatedRanges)
+#pragma alloc_text(PAGE, FspFsvolFileSystemControlQueryAllocatedRangesComplete)
 #pragma alloc_text(PAGE, FspFsvolFileSystemControlOplock)
 // !#pragma alloc_text(PAGE, FspFsvolFileSystemControlOplockCompletion)
 #pragma alloc_text(PAGE, FspFsvolFileSystemControlOplockCompletionWork)
@@ -64,7 +115,63 @@ FSP_DRIVER_DISPATCH FspFileSystemControl;
 enum
 {
     RequestFileNode                     = 0,
+    RequestSrcFileNode                  = 1,
+    RequestSrcFileObject                = 2,
+    RequestLockMode                     = 3, /* 0=FspFileNode标准单锁; 1=DuplicateExtents裸双节点锁 */
 };
+
+static VOID FspFsctlAcquireNodeFullRaw(FSP_FILE_NODE *FileNode)
+{
+    ExAcquireResourceExclusiveLite(FileNode->Header.Resource, TRUE);
+    ExAcquireResourceExclusiveLite(FileNode->Header.PagingIoResource, TRUE);
+}
+
+static VOID FspFsctlSetNodeFullOwnerRaw(FSP_FILE_NODE *FileNode, PVOID Owner)
+{
+    PVOID OwnerTag = (PVOID)((UINT_PTR)Owner | 3);
+    ExSetResourceOwnerPointer(FileNode->Header.Resource, OwnerTag);
+    ExSetResourceOwnerPointer(FileNode->Header.PagingIoResource, OwnerTag);
+}
+
+static VOID FspFsctlReleaseNodeFullRaw(FSP_FILE_NODE *FileNode)
+{
+    ExReleaseResourceLite(FileNode->Header.PagingIoResource);
+    ExReleaseResourceLite(FileNode->Header.Resource);
+}
+
+static VOID FspFsctlReleaseNodeFullOwnerRaw(FSP_FILE_NODE *FileNode, PVOID Owner)
+{
+    PVOID OwnerTag = (PVOID)((UINT_PTR)Owner | 3);
+    ExReleaseResourceForThreadLite(FileNode->Header.PagingIoResource, (ERESOURCE_THREAD)OwnerTag);
+    ExReleaseResourceForThreadLite(FileNode->Header.Resource, (ERESOURCE_THREAD)OwnerTag);
+}
+
+static NTSTATUS FspFsctlFlushRangeChunks(
+    FSP_FILE_NODE *FileNode,
+    UINT64 Offset,
+    UINT64 Length,
+    BOOLEAN FlushAndPurge)
+{
+    if (0 == FileNode->NonPaged->SectionObjectPointers.DataSectionObject &&
+        0 == FileNode->NonPaged->SectionObjectPointers.SharedCacheMap)
+        return STATUS_SUCCESS;
+
+    if (0 == Length)
+        return FspFileNodeFlushAndPurgeCache(FileNode, Offset, 0, FlushAndPurge);
+
+    UINT64 CurOff = Offset;
+    UINT64 Remain = Length;
+    while (0 < Remain)
+    {
+        ULONG Chunk = (Remain > 0x40000000ULL) ? 0x40000000UL : (ULONG)Remain;
+        NTSTATUS Status = FspFileNodeFlushAndPurgeCache(FileNode, CurOff, Chunk, FlushAndPurge);
+        if (!NT_SUCCESS(Status))
+            return Status;
+        CurOff += Chunk;
+        Remain -= Chunk;
+    }
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS FspFsctlFileSystemControl(
     PDEVICE_OBJECT FsctlDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
@@ -712,6 +819,558 @@ static NTSTATUS FspFsvolFileSystemControlGetRetrievalPointers(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS FspFsvolFileSystemControlDuplicateExtents(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp,
+    BOOLEAN IsEx)
+{
+    PAGED_CODE();
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!FsvolDeviceExtension->VolumeParams.SupportsExtentAndSparseFsctl)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    PFILE_OBJECT DstFileObject = IrpSp->FileObject;
+    if (!FspFileNodeIsValid(DstFileObject->FsContext))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_FILE_NODE *DstFileNode = DstFileObject->FsContext;
+    FSP_FILE_DESC *DstFileDesc = DstFileObject->FsContext2;
+    ASSERT(DstFileNode == DstFileDesc->FileNode);
+
+    if (DstFileNode->IsDirectory || 0 != DstFileNode->MainFileNode)
+        return STATUS_INVALID_PARAMETER;
+    if (!FlagOn(DstFileDesc->GrantedAccess, FILE_WRITE_DATA))
+        return STATUS_ACCESS_DENIED;
+    if (FlagOn(ReadAcquire(&DstFileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    PVOID InputBuffer = Irp->AssociatedIrp.SystemBuffer;
+    ULONG InputBufferLength = IrpSp->Parameters.FileSystemControl.InputBufferLength;
+    ULONG OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+    if (0 == InputBuffer || 0 != OutputBufferLength)
+        return STATUS_INVALID_PARAMETER;
+
+    HANDLE SrcHandle = 0;
+    LONGLONG SourceOffset = 0, TargetOffset = 0, ByteCount = 0;
+    ULONG Flags = 0;
+
+    if (IsEx)
+    {
+        if (InputBufferLength < sizeof(DUPLICATE_EXTENTS_DATA_EX))
+            return STATUS_INVALID_BUFFER_SIZE;
+        PDUPLICATE_EXTENTS_DATA_EX ExData = (PDUPLICATE_EXTENTS_DATA_EX)InputBuffer;
+        if (sizeof(DUPLICATE_EXTENTS_DATA_EX) != ExData->Size)
+            return STATUS_INVALID_PARAMETER;
+        SrcHandle = ExData->FileHandle;
+        SourceOffset = ExData->SourceFileOffset.QuadPart;
+        TargetOffset = ExData->TargetFileOffset.QuadPart;
+        ByteCount = ExData->ByteCount.QuadPart;
+        Flags = ExData->Flags;
+    }
+    else
+    {
+        if (InputBufferLength < sizeof(DUPLICATE_EXTENTS_DATA))
+            return STATUS_INVALID_BUFFER_SIZE;
+        PDUPLICATE_EXTENTS_DATA Data = (PDUPLICATE_EXTENTS_DATA)InputBuffer;
+        SrcHandle = Data->FileHandle;
+        SourceOffset = Data->SourceFileOffset.QuadPart;
+        TargetOffset = Data->TargetFileOffset.QuadPart;
+        ByteCount = Data->ByteCount.QuadPart;
+    }
+
+    if (0 == SrcHandle ||
+        SourceOffset < 0 || TargetOffset < 0 || ByteCount < 0 ||
+        SourceOffset > MAXLONGLONG - ByteCount ||
+        TargetOffset > MAXLONGLONG - ByteCount)
+        return STATUS_INVALID_PARAMETER;
+
+    PFILE_OBJECT SrcFileObject = 0;
+    NTSTATUS Result = ObReferenceObjectByHandle(
+        SrcHandle,
+        FILE_READ_DATA,
+        *IoFileObjectType,
+        Irp->RequestorMode,
+        (PVOID *)&SrcFileObject,
+        0);
+    if (!NT_SUCCESS(Result))
+        return Result;
+
+    /* 严格校验源句柄同卷所有权：DeviceObject + 有效 FSP_FILE_NODE + FsvolDeviceObject 一致 */
+    if (IoGetRelatedDeviceObject(SrcFileObject) != IoGetRelatedDeviceObject(DstFileObject) ||
+        !FspFileNodeIsValid(SrcFileObject->FsContext))
+    {
+        ObDereferenceObject(SrcFileObject);
+        return STATUS_NOT_SAME_DEVICE;
+    }
+
+    FSP_FILE_NODE *SrcFileNode = SrcFileObject->FsContext;
+    FSP_FILE_DESC *SrcFileDesc = SrcFileObject->FsContext2;
+    if (SrcFileNode->FsvolDeviceObject != FsvolDeviceObject ||
+        0 == SrcFileDesc ||
+        SrcFileDesc->FileNode != SrcFileNode)
+    {
+        ObDereferenceObject(SrcFileObject);
+        return STATUS_NOT_SAME_DEVICE;
+    }
+
+    if (SrcFileNode->IsDirectory || 0 != SrcFileNode->MainFileNode)
+    {
+        ObDereferenceObject(SrcFileObject);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* 按严格指针序获取双节点排他 Full 锁，彻底杜绝并发双向克隆死锁 */
+    BOOLEAN SameNode = (SrcFileNode == DstFileNode);
+    FSP_FILE_NODE *FirstNode = SameNode ? DstFileNode :
+        ((UINT_PTR)SrcFileNode < (UINT_PTR)DstFileNode ? SrcFileNode : DstFileNode);
+    FSP_FILE_NODE *SecondNode = SameNode ? 0 :
+        ((UINT_PTR)SrcFileNode < (UINT_PTR)DstFileNode ? DstFileNode : SrcFileNode);
+
+    FspFsctlAcquireNodeFullRaw(FirstNode);
+    if (0 != SecondNode)
+        FspFsctlAcquireNodeFullRaw(SecondNode);
+
+    /* 在源/目标均受排他锁保护下先刷源脏页并刷逐目标覆盖区间，防数据陈旧 */
+    PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
+    IoSetTopLevelIrp(0);
+    Result = FspFsctlFlushRangeChunks(SrcFileNode, (UINT64)SourceOffset, (UINT64)ByteCount, FALSE);
+    if (NT_SUCCESS(Result))
+        Result = FspFsctlFlushRangeChunks(DstFileNode, (UINT64)TargetOffset, (UINT64)ByteCount, TRUE);
+    IoSetTopLevelIrp(SavedTopLevelIrp);
+    if (!NT_SUCCESS(Result))
+    {
+        if (0 != SecondNode)
+            FspFsctlReleaseNodeFullRaw(SecondNode);
+        FspFsctlReleaseNodeFullRaw(FirstNode);
+        ObDereferenceObject(SrcFileObject);
+        return Result;
+    }
+
+    FSP_FSCTL_TRANSACT_REQ *Request = 0;
+    Result = FspIopCreateRequestEx(Irp, 0, sizeof(FSP_FSCTL_DUPLICATE_EXTENTS_REQ),
+        FspFsvolFileSystemControlRequestFini, &Request);
+    if (!NT_SUCCESS(Result))
+    {
+        if (0 != SecondNode)
+            FspFsctlReleaseNodeFullRaw(SecondNode);
+        FspFsctlReleaseNodeFullRaw(FirstNode);
+        ObDereferenceObject(SrcFileObject);
+        return Result;
+    }
+
+    FSP_FSCTL_DUPLICATE_EXTENTS_REQ *Payload = (FSP_FSCTL_DUPLICATE_EXTENTS_REQ *)Request->Buffer;
+    RtlZeroMemory(Payload, sizeof(*Payload));
+    Payload->SrcUserContext = SrcFileNode->UserContext;
+    Payload->SrcUserContext2 = SrcFileDesc->UserContext2;
+    Payload->SourceFileOffset = (UINT64)SourceOffset;
+    Payload->TargetFileOffset = (UINT64)TargetOffset;
+    Payload->ByteCount = (UINT64)ByteCount;
+    Payload->Flags = Flags;
+
+    Request->Kind = FspFsctlTransactFileSystemControlKind;
+    Request->Req.FileSystemControl.UserContext = DstFileNode->UserContext;
+    Request->Req.FileSystemControl.UserContext2 = DstFileDesc->UserContext2;
+    Request->Req.FileSystemControl.FsControlCode = IrpSp->Parameters.FileSystemControl.FsControlCode;
+    Request->Req.FileSystemControl.Buffer.Offset = 0;
+    Request->Req.FileSystemControl.Buffer.Size = sizeof(FSP_FSCTL_DUPLICATE_EXTENTS_REQ);
+
+    FspFsctlSetNodeFullOwnerRaw(FirstNode, Request);
+    if (0 != SecondNode)
+        FspFsctlSetNodeFullOwnerRaw(SecondNode, Request);
+
+    FspIopRequestContext(Request, RequestFileNode) = FirstNode;
+    FspIopRequestContext(Request, RequestSrcFileNode) = SecondNode;
+    FspIopRequestContext(Request, RequestSrcFileObject) = SrcFileObject;
+    FspIopRequestContext(Request, RequestLockMode) = (PVOID)(UINT_PTR)1;
+
+    InterlockedIncrement64(&FsvolDeviceExtension->DiagFsctlForwarded);
+    return FSP_STATUS_IOQ_POST;
+}
+
+static NTSTATUS FspFsvolFileSystemControlDuplicateExtentsComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response)
+{
+    PAGED_CODE();
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT DstFileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *DstFileNode = DstFileObject->FsContext;
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+    const FSP_FSCTL_DUPLICATE_EXTENTS_REQ *Payload =
+        (const FSP_FSCTL_DUPLICATE_EXTENTS_REQ *)Request->Buffer;
+    UINT64 TargetOffset = Payload->TargetFileOffset;
+    UINT64 ByteCount = Payload->ByteCount;
+
+    if (sizeof(FSP_FSCTL_FILE_INFO) == Response->Rsp.FileSystemControl.Buffer.Size &&
+        Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset + sizeof(FSP_FSCTL_FILE_INFO) <=
+            (PUINT8)Response + Response->Size)
+    {
+        const FSP_FSCTL_FILE_INFO *FileInfo =
+            (const FSP_FSCTL_FILE_INFO *)(Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset);
+        FspFileNodeSetFileInfo(DstFileNode, DstFileObject, FileInfo, TRUE);
+    }
+    else
+    {
+        FspFileNodeInvalidateFileInfo(DstFileNode);
+    }
+
+    if (!FlagOn(DstFileObject->Flags, FO_FILE_MODIFIED))
+        InterlockedOr((volatile LONG *)&DstFileObject->Flags, FO_FILE_MODIFIED);
+
+    /* 先释放以 Request 为属主的双节点锁，再按需在当前线程属主下执行缓存失效，彻底杜绝 Cc 回调递归锁死锁 */
+    FSP_FILE_NODE *FirstNode = FspIopRequestContext(Request, RequestFileNode);
+    FSP_FILE_NODE *SecondNode = FspIopRequestContext(Request, RequestSrcFileNode);
+    FspIopRequestContext(Request, RequestFileNode) = 0;
+    FspIopRequestContext(Request, RequestSrcFileNode) = 0;
+    if (0 != SecondNode)
+        FspFsctlReleaseNodeFullOwnerRaw(SecondNode, Request);
+    if (0 != FirstNode)
+        FspFsctlReleaseNodeFullOwnerRaw(FirstNode, Request);
+
+    if (0 != DstFileNode->NonPaged->SectionObjectPointers.DataSectionObject ||
+        0 != DstFileNode->NonPaged->SectionObjectPointers.SharedCacheMap)
+    {
+        FspFileNodeAcquireExclusive(DstFileNode, Full);
+        PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
+        IoSetTopLevelIrp(0);
+        (VOID)FspFsctlFlushRangeChunks(DstFileNode, TargetOffset, ByteCount, TRUE);
+        IoSetTopLevelIrp(SavedTopLevelIrp);
+        FspFileNodeRelease(DstFileNode, Full);
+    }
+
+    Irp->IoStatus.Information = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS FspFsvolFileSystemControlSetSparse(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PAGED_CODE();
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!FsvolDeviceExtension->VolumeParams.SupportsExtentAndSparseFsctl)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    if (!FspFileNodeIsValid(FileObject->FsContext))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+    ASSERT(FileNode == FileDesc->FileNode);
+
+    if (FileNode->IsDirectory)
+        return STATUS_INVALID_PARAMETER;
+    if (!FlagOn(FileDesc->GrantedAccess, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES))
+        return STATUS_ACCESS_DENIED;
+    if (FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    ULONG InputBufferLength = IrpSp->Parameters.FileSystemControl.InputBufferLength;
+    ULONG OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+    if (0 != OutputBufferLength)
+        return STATUS_INVALID_PARAMETER;
+
+    BOOLEAN SetSparse = TRUE;
+    if (0 != InputBufferLength)
+    {
+        if (0 == Irp->AssociatedIrp.SystemBuffer || InputBufferLength < sizeof(FILE_SET_SPARSE_BUFFER))
+            return STATUS_INVALID_BUFFER_SIZE;
+        SetSparse = !!((PFILE_SET_SPARSE_BUFFER)Irp->AssociatedIrp.SystemBuffer)->SetSparse;
+    }
+
+    FspFileNodeAcquireExclusive(FileNode, Full);
+
+    FSP_FSCTL_TRANSACT_REQ *Request = 0;
+    NTSTATUS Result = FspIopCreateRequestEx(Irp, 0, sizeof(FSP_FSCTL_SET_SPARSE_REQ),
+        FspFsvolFileSystemControlRequestFini, &Request);
+    if (!NT_SUCCESS(Result))
+    {
+        FspFileNodeRelease(FileNode, Full);
+        return Result;
+    }
+
+    FSP_FSCTL_SET_SPARSE_REQ *Payload = (FSP_FSCTL_SET_SPARSE_REQ *)Request->Buffer;
+    Payload->SetSparse = SetSparse ? 1U : 0U;
+    Payload->Reserved0 = 0;
+
+    Request->Kind = FspFsctlTransactFileSystemControlKind;
+    Request->Req.FileSystemControl.UserContext = FileNode->UserContext;
+    Request->Req.FileSystemControl.UserContext2 = FileDesc->UserContext2;
+    Request->Req.FileSystemControl.FsControlCode = FSCTL_SET_SPARSE;
+    Request->Req.FileSystemControl.Buffer.Offset = 0;
+    Request->Req.FileSystemControl.Buffer.Size = sizeof(FSP_FSCTL_SET_SPARSE_REQ);
+
+    FspFileNodeSetOwner(FileNode, Full, Request);
+    FspIopRequestContext(Request, RequestFileNode) = FileNode;
+
+    InterlockedIncrement64(&FsvolDeviceExtension->DiagFsctlForwarded);
+    return FSP_STATUS_IOQ_POST;
+}
+
+static NTSTATUS FspFsvolFileSystemControlSetSparseComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response)
+{
+    PAGED_CODE();
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+
+    if (sizeof(FSP_FSCTL_FILE_INFO) == Response->Rsp.FileSystemControl.Buffer.Size &&
+        Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset + sizeof(FSP_FSCTL_FILE_INFO) <=
+            (PUINT8)Response + Response->Size)
+    {
+        const FSP_FSCTL_FILE_INFO *FileInfo =
+            (const FSP_FSCTL_FILE_INFO *)(Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset);
+        FspFileNodeSetFileInfo(FileNode, FileObject, FileInfo, FALSE);
+    }
+    else
+    {
+        FspFileNodeInvalidateFileInfo(FileNode);
+    }
+
+    FspFileNodeNotifyChange(FileNode, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED, FALSE);
+    Irp->IoStatus.Information = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS FspFsvolFileSystemControlSetZeroData(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PAGED_CODE();
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!FsvolDeviceExtension->VolumeParams.SupportsExtentAndSparseFsctl)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    if (!FspFileNodeIsValid(FileObject->FsContext))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+    ASSERT(FileNode == FileDesc->FileNode);
+
+    if (FileNode->IsDirectory)
+        return STATUS_INVALID_PARAMETER;
+    if (!FlagOn(FileDesc->GrantedAccess, FILE_WRITE_DATA))
+        return STATUS_ACCESS_DENIED;
+    if (FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
+    PVOID InputBuffer = Irp->AssociatedIrp.SystemBuffer;
+    ULONG InputBufferLength = IrpSp->Parameters.FileSystemControl.InputBufferLength;
+    ULONG OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+    if (0 == InputBuffer || InputBufferLength < sizeof(FILE_ZERO_DATA_INFORMATION) || 0 != OutputBufferLength)
+        return STATUS_INVALID_PARAMETER;
+
+    PFILE_ZERO_DATA_INFORMATION ZeroInfo = (PFILE_ZERO_DATA_INFORMATION)InputBuffer;
+    if (ZeroInfo->FileOffset.QuadPart < 0 ||
+        ZeroInfo->BeyondFinalZero.QuadPart < ZeroInfo->FileOffset.QuadPart)
+        return STATUS_INVALID_PARAMETER;
+
+    UINT64 ZeroLen = (UINT64)(ZeroInfo->BeyondFinalZero.QuadPart - ZeroInfo->FileOffset.QuadPart);
+
+    FspFileNodeAcquireExclusive(FileNode, Full);
+
+    NTSTATUS Result = FspFsctlFlushRangeChunks(FileNode, (UINT64)ZeroInfo->FileOffset.QuadPart, ZeroLen, TRUE);
+    if (!NT_SUCCESS(Result))
+    {
+        FspFileNodeRelease(FileNode, Full);
+        return Result;
+    }
+
+    FSP_FSCTL_TRANSACT_REQ *Request = 0;
+    Result = FspIopCreateRequestEx(Irp, 0, sizeof(FSP_FSCTL_SET_ZERO_DATA_REQ),
+        FspFsvolFileSystemControlRequestFini, &Request);
+    if (!NT_SUCCESS(Result))
+    {
+        FspFileNodeRelease(FileNode, Full);
+        return Result;
+    }
+
+    FSP_FSCTL_SET_ZERO_DATA_REQ *Payload = (FSP_FSCTL_SET_ZERO_DATA_REQ *)Request->Buffer;
+    Payload->FileOffset = (UINT64)ZeroInfo->FileOffset.QuadPart;
+    Payload->BeyondFinalZero = (UINT64)ZeroInfo->BeyondFinalZero.QuadPart;
+
+    Request->Kind = FspFsctlTransactFileSystemControlKind;
+    Request->Req.FileSystemControl.UserContext = FileNode->UserContext;
+    Request->Req.FileSystemControl.UserContext2 = FileDesc->UserContext2;
+    Request->Req.FileSystemControl.FsControlCode = FSCTL_SET_ZERO_DATA;
+    Request->Req.FileSystemControl.Buffer.Offset = 0;
+    Request->Req.FileSystemControl.Buffer.Size = sizeof(FSP_FSCTL_SET_ZERO_DATA_REQ);
+
+    FspFileNodeSetOwner(FileNode, Full, Request);
+    FspIopRequestContext(Request, RequestFileNode) = FileNode;
+
+    InterlockedIncrement64(&FsvolDeviceExtension->DiagFsctlForwarded);
+    return FSP_STATUS_IOQ_POST;
+}
+
+static NTSTATUS FspFsvolFileSystemControlSetZeroDataComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response)
+{
+    PAGED_CODE();
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+
+    if (sizeof(FSP_FSCTL_FILE_INFO) == Response->Rsp.FileSystemControl.Buffer.Size &&
+        Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset + sizeof(FSP_FSCTL_FILE_INFO) <=
+            (PUINT8)Response + Response->Size)
+    {
+        const FSP_FSCTL_FILE_INFO *FileInfo =
+            (const FSP_FSCTL_FILE_INFO *)(Response->Buffer + Response->Rsp.FileSystemControl.Buffer.Offset);
+        FspFileNodeSetFileInfo(FileNode, FileObject, FileInfo, FALSE);
+    }
+    else
+    {
+        FspFileNodeInvalidateFileInfo(FileNode);
+    }
+
+    if (!FlagOn(FileObject->Flags, FO_FILE_MODIFIED))
+        InterlockedOr((volatile LONG *)&FileObject->Flags, FO_FILE_MODIFIED);
+
+    Irp->IoStatus.Information = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS FspFsvolFileSystemControlQueryAllocatedRanges(
+    PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
+{
+    PAGED_CODE();
+
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (!FsvolDeviceExtension->VolumeParams.SupportsExtentAndSparseFsctl)
+        return STATUS_INVALID_DEVICE_REQUEST;
+
+    PFILE_OBJECT FileObject = IrpSp->FileObject;
+    if (!FspFileNodeIsValid(FileObject->FsContext))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_FILE_NODE *FileNode = FileObject->FsContext;
+    FSP_FILE_DESC *FileDesc = FileObject->FsContext2;
+    ASSERT(FileNode == FileDesc->FileNode);
+
+    if (FileNode->IsDirectory)
+        return STATUS_INVALID_PARAMETER;
+
+    PVOID InputBuffer = IrpSp->Parameters.FileSystemControl.Type3InputBuffer;
+    ULONG InputBufferLength = IrpSp->Parameters.FileSystemControl.InputBufferLength;
+    ULONG OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+
+    if (0 == InputBuffer || InputBufferLength < sizeof(FILE_ALLOCATED_RANGE_BUFFER))
+        return STATUS_INVALID_PARAMETER;
+
+    FILE_ALLOCATED_RANGE_BUFFER QueryRange;
+    if (UserMode == Irp->RequestorMode)
+    {
+        try
+        {
+            ProbeForRead(InputBuffer, sizeof(QueryRange), sizeof(UCHAR));
+            RtlCopyMemory(&QueryRange, InputBuffer, sizeof(QueryRange));
+        }
+        except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return GetExceptionCode();
+        }
+    }
+    else
+    {
+        RtlCopyMemory(&QueryRange, InputBuffer, sizeof(QueryRange));
+    }
+
+    if (QueryRange.FileOffset.QuadPart < 0 ||
+        QueryRange.Length.QuadPart < 0 ||
+        QueryRange.FileOffset.QuadPart > MAXLONGLONG - QueryRange.Length.QuadPart)
+        return STATUS_INVALID_PARAMETER;
+
+    if (0 < OutputBufferLength)
+    {
+        if (0 == Irp->UserBuffer && 0 == Irp->MdlAddress)
+            return STATUS_INVALID_USER_BUFFER;
+        if (OutputBufferLength < sizeof(FILE_ALLOCATED_RANGE_BUFFER))
+            return STATUS_BUFFER_TOO_SMALL;
+        /* METHOD_NEITHER 输出缓冲在客户端线程提前锁页，供异步完成线程安全拷贝 */
+        NTSTATUS LockStatus = FspLockUserBuffer(Irp, OutputBufferLength, IoWriteAccess);
+        if (!NT_SUCCESS(LockStatus))
+            return LockStatus;
+    }
+
+    ULONG MaxOut = OutputBufferLength;
+    if (MaxOut > FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX)
+        MaxOut = FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX;
+    MaxOut = (MaxOut / sizeof(FILE_ALLOCATED_RANGE_BUFFER)) * sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+
+    FspFileNodeAcquireShared(FileNode, Full);
+
+    FSP_FSCTL_TRANSACT_REQ *Request = 0;
+    NTSTATUS Result = FspIopCreateRequestEx(Irp, 0, sizeof(FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ),
+        FspFsvolFileSystemControlRequestFini, &Request);
+    if (!NT_SUCCESS(Result))
+    {
+        FspFileNodeRelease(FileNode, Full);
+        return Result;
+    }
+
+    FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ *Payload =
+        (FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ *)Request->Buffer;
+    Payload->FileOffset = (UINT64)QueryRange.FileOffset.QuadPart;
+    Payload->Length = (UINT64)QueryRange.Length.QuadPart;
+    Payload->MaxOutputLength = MaxOut;
+    Payload->Reserved0 = 0;
+
+    Request->Kind = FspFsctlTransactFileSystemControlKind;
+    Request->Req.FileSystemControl.UserContext = FileNode->UserContext;
+    Request->Req.FileSystemControl.UserContext2 = FileDesc->UserContext2;
+    Request->Req.FileSystemControl.FsControlCode = FSCTL_QUERY_ALLOCATED_RANGES;
+    Request->Req.FileSystemControl.Buffer.Offset = 0;
+    Request->Req.FileSystemControl.Buffer.Size = sizeof(FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ);
+
+    FspFileNodeSetOwner(FileNode, Full, Request);
+    FspIopRequestContext(Request, RequestFileNode) = FileNode;
+
+    InterlockedIncrement64(&FsvolDeviceExtension->DiagFsctlForwarded);
+    return FSP_STATUS_IOQ_POST;
+}
+
+static NTSTATUS FspFsvolFileSystemControlQueryAllocatedRangesComplete(
+    PIRP Irp, const FSP_FSCTL_TRANSACT_RSP *Response)
+{
+    PAGED_CODE();
+
+    PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG OutputBufferLength = IrpSp->Parameters.FileSystemControl.OutputBufferLength;
+    ULONG RspOff = Response->Rsp.FileSystemControl.Buffer.Offset;
+    ULONG RspSize = Response->Rsp.FileSystemControl.Buffer.Size;
+
+    if (0 != (RspSize % sizeof(FILE_ALLOCATED_RANGE_BUFFER)) ||
+        RspSize > OutputBufferLength ||
+        Response->Buffer + RspOff + RspSize > (PUINT8)Response + Response->Size)
+    {
+        Irp->IoStatus.Information = 0;
+        return STATUS_INTERNAL_ERROR;
+    }
+
+    if (0 < RspSize)
+    {
+        PVOID SystemAddress = (0 != Irp->MdlAddress) ?
+            MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute) : 0;
+        if (0 == SystemAddress)
+        {
+            Irp->IoStatus.Information = 0;
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlCopyMemory(SystemAddress, Response->Buffer + RspOff, RspSize);
+    }
+
+    Irp->IoStatus.Information = RspSize;
+    return (STATUS_BUFFER_OVERFLOW == Response->IoStatus.Status) ?
+        STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+}
+
 static NTSTATUS FspFsvolFileSystemControl(
     PDEVICE_OBJECT FsvolDeviceObject, PIRP Irp, PIO_STACK_LOCATION IrpSp)
 {
@@ -738,6 +1397,21 @@ static NTSTATUS FspFsvolFileSystemControl(
         case FSCTL_SET_REPARSE_POINT:
         case FSCTL_DELETE_REPARSE_POINT:
             Result = FspFsvolFileSystemControlReparsePoint(FsvolDeviceObject, Irp, IrpSp, TRUE);
+            break;
+        case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+            Result = FspFsvolFileSystemControlDuplicateExtents(FsvolDeviceObject, Irp, IrpSp, FALSE);
+            break;
+        case FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX:
+            Result = FspFsvolFileSystemControlDuplicateExtents(FsvolDeviceObject, Irp, IrpSp, TRUE);
+            break;
+        case FSCTL_SET_SPARSE:
+            Result = FspFsvolFileSystemControlSetSparse(FsvolDeviceObject, Irp, IrpSp);
+            break;
+        case FSCTL_SET_ZERO_DATA:
+            Result = FspFsvolFileSystemControlSetZeroData(FsvolDeviceObject, Irp, IrpSp);
+            break;
+        case FSCTL_QUERY_ALLOCATED_RANGES:
+            Result = FspFsvolFileSystemControlQueryAllocatedRanges(FsvolDeviceObject, Irp, IrpSp);
             break;
         case FSCTL_REQUEST_OPLOCK_LEVEL_1:
         case FSCTL_REQUEST_OPLOCK_LEVEL_2:
@@ -775,7 +1449,12 @@ NTSTATUS FspFsvolFileSystemControlComplete(
     if (0 == IrpSp->FileObject)
         FSP_RETURN();
 
-    if (!NT_SUCCESS(Response->IoStatus.Status))
+    ULONG FsControlCode = (IRP_MN_USER_FS_REQUEST == IrpSp->MinorFunction) ?
+        IrpSp->Parameters.FileSystemControl.FsControlCode : 0;
+
+    if (!NT_SUCCESS(Response->IoStatus.Status) &&
+        !(STATUS_BUFFER_OVERFLOW == Response->IoStatus.Status &&
+          FSCTL_QUERY_ALLOCATED_RANGES == FsControlCode))
     {
         Irp->IoStatus.Information = 0;
         Result = Response->IoStatus.Status;
@@ -790,7 +1469,7 @@ NTSTATUS FspFsvolFileSystemControlComplete(
     switch (IrpSp->MinorFunction)
     {
     case IRP_MN_USER_FS_REQUEST:
-        switch (IrpSp->Parameters.FileSystemControl.FsControlCode)
+        switch (FsControlCode)
         {
         case FSCTL_GET_REPARSE_POINT:
             Result = FspFsvolFileSystemControlReparsePointComplete(Irp, Response, FALSE);
@@ -799,14 +1478,31 @@ NTSTATUS FspFsvolFileSystemControlComplete(
         case FSCTL_DELETE_REPARSE_POINT:
             Result = FspFsvolFileSystemControlReparsePointComplete(Irp, Response, TRUE);
             break;
+        case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+        case FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX:
+            Result = FspFsvolFileSystemControlDuplicateExtentsComplete(Irp, Response);
+            break;
+        case FSCTL_SET_SPARSE:
+            Result = FspFsvolFileSystemControlSetSparseComplete(Irp, Response);
+            break;
+        case FSCTL_SET_ZERO_DATA:
+            Result = FspFsvolFileSystemControlSetZeroDataComplete(Irp, Response);
+            break;
+        case FSCTL_QUERY_ALLOCATED_RANGES:
+            Result = FspFsvolFileSystemControlQueryAllocatedRangesComplete(Irp, Response);
+            break;
         }
         break;
     }
 
     ASSERT(STATUS_INVALID_DEVICE_REQUEST != Result);
 
-    FspIopRequestContext(Request, RequestFileNode) = 0;
-    FspFileNodeReleaseOwner(FileNode, Full, Request);
+    if (0 == FspIopRequestContext(Request, RequestLockMode))
+    {
+        FspIopRequestContext(Request, RequestFileNode) = 0;
+        FspFileNodeReleaseOwner(FileNode, Full, Request);
+    }
+    /* RequestLockMode == 1 (DuplicateExtents) 交由 FspFsvolFileSystemControlRequestFini 统一逆序解锁并解引用 SrcFileObject */
 
     FSP_LEAVE_IOC(
         "%s%sFileObject=%p",
@@ -820,10 +1516,24 @@ static VOID FspFsvolFileSystemControlRequestFini(FSP_FSCTL_TRANSACT_REQ *Request
 {
     PAGED_CODE();
 
-    FSP_FILE_NODE *FileNode = Context[RequestFileNode];
+    FSP_FILE_NODE *FirstNode = Context[RequestFileNode];
+    FSP_FILE_NODE *SecondNode = Context[RequestSrcFileNode];
+    PFILE_OBJECT SrcFileObject = Context[RequestSrcFileObject];
+    UINT_PTR LockMode = (UINT_PTR)Context[RequestLockMode];
 
-    if (0 != FileNode)
-        FspFileNodeReleaseOwner(FileNode, Full, Request);
+    if (1 == LockMode)
+    {
+        if (0 != SecondNode)
+            FspFsctlReleaseNodeFullOwnerRaw(SecondNode, Request);
+        if (0 != FirstNode)
+            FspFsctlReleaseNodeFullOwnerRaw(FirstNode, Request);
+        if (0 != SrcFileObject)
+            ObDereferenceObject(SrcFileObject);
+    }
+    else if (0 != FirstNode)
+    {
+        FspFileNodeReleaseOwner(FirstNode, Full, Request);
+    }
 }
 
 NTSTATUS FspFileSystemControl(

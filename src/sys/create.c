@@ -1125,8 +1125,16 @@ NTSTATUS FspFsvolCreateComplete(
 
         if (FileNode != OpenedFileNode)
         {
+            UINT32 OpenedPolicy = Response->Rsp.Create.Opened.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
             FspFileNodeDereference(FileNode);
             FileDesc->FileNode = FileNode = OpenedFileNode;
+            if (0 != OpenedPolicy)
+                InterlockedExchange(&FileNode->FilePolicy, (LONG)OpenedPolicy);
+        }
+        else
+        {
+            UINT32 OpenedPolicy = Response->Rsp.Create.Opened.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
+            InterlockedExchange(&FileNode->FilePolicy, (LONG)OpenedPolicy);
         }
 
         /* set up the AccessState */
@@ -1149,9 +1157,12 @@ NTSTATUS FspFsvolCreateComplete(
                 FILE_ATTRIBUTE_TEMPORARY))
                 SetFlag(FileObject->Flags, FO_TEMPORARY_FILE);
         }
-        if (FspTimeoutInfinity32 == FsvolDeviceExtension->VolumeParams.FileInfoTimeout &&
+        UINT32 EffectiveFilePolicy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+        if ((FspTimeoutInfinity32 == FsvolDeviceExtension->VolumeParams.FileInfoTimeout ||
+                FlagOn(EffectiveFilePolicy, FSP_FILE_POLICY_IMMUTABLE_DATA)) &&
             !FlagOn(IrpSp->Parameters.Create.Options, FILE_NO_INTERMEDIATE_BUFFERING) &&
-            !Response->Rsp.Create.Opened.DisableCache)
+            !Response->Rsp.Create.Opened.DisableCache &&
+            !FlagOn(EffectiveFilePolicy, FSP_FILE_POLICY_DIRECT_BYPASS_CACHE))
             /* enable caching! */
             SetFlag(FileObject->Flags, FO_CACHE_SUPPORTED);
 

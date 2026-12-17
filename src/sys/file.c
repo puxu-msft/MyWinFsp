@@ -84,7 +84,7 @@ BOOLEAN FspFileNodeReferenceDirInfo(FSP_FILE_NODE *FileNode, PCVOID *PBuffer, PU
 VOID FspFileNodeSetDirInfo(FSP_FILE_NODE *FileNode, PCVOID Buffer, ULONG Size);
 BOOLEAN FspFileNodeTrySetDirInfo(FSP_FILE_NODE *FileNode, PCVOID Buffer, ULONG Size,
     ULONG DirInfoChangeNumber);
-static VOID FspFileNodeInvalidateDirInfo(FSP_FILE_NODE *FileNode);
+VOID FspFileNodeInvalidateDirInfo(FSP_FILE_NODE *FileNode);
 static VOID FspFileNodeInvalidateDirInfoByName(PDEVICE_OBJECT FsvolDeviceObject,
     PUNICODE_STRING FileName);
 VOID FspFileNodeInvalidateParentDirInfo(FSP_FILE_NODE *FileNode);
@@ -1906,7 +1906,9 @@ VOID FspFileNodeSetFileInfo(FSP_FILE_NODE *FileNode, PFILE_OBJECT CcFileObject,
     }
 
     FileNode->FileInfoExpirationTime = FileNode->BasicInfoExpirationTime =
-        FspExpirationTimeFromMillis(FsvolDeviceExtension->VolumeParams.FileInfoTimeout);
+        FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA) ?
+            FspTimeoutInfinity64 :
+            FspExpirationTimeFromMillis(FsvolDeviceExtension->VolumeParams.FileInfoTimeout);
     FileNode->FileInfoChangeNumber++;
 
     FSP_FILE_NODE *MainFileNode = FileNode;
@@ -2234,7 +2236,7 @@ BOOLEAN FspFileNodeTrySetDirInfo(FSP_FILE_NODE *FileNode, PCVOID Buffer, ULONG S
     return TRUE;
 }
 
-static VOID FspFileNodeInvalidateDirInfo(FSP_FILE_NODE *FileNode)
+VOID FspFileNodeInvalidateDirInfo(FSP_FILE_NODE *FileNode)
 {
     // !PAGED_CODE();
 

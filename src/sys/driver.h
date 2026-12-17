@@ -780,9 +780,12 @@ VOID FspSiloFinalize(VOID);
 VOID FspSiloEnumerate(FSP_SILO_ENUM_CALLBACK EnumFn);
 
 /* process buffers */
-#define FSP_WRITE_CONTEXT_SHARED_FLAG   ((UINT_PTR)1)
+#define FSP_WRITE_CONTEXT_SHARED_FLAG       ((UINT_PTR)1)
+#define FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG ((UINT_PTR)2)
+#define FSP_WRITE_CONTEXT_FLAGS_MASK        (FSP_WRITE_CONTEXT_SHARED_FLAG | FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG)
 VOID FspFastIoBufferInitialize(VOID);
 VOID FspFastIoBufferFinalize(VOID);
+VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses);
 #define FspProcessBufferSizeMax         (64 * 1024)
 NTSTATUS FspProcessBufferInitialize(VOID);
 VOID FspProcessBufferFinalize(VOID);
@@ -1093,6 +1096,9 @@ FSP_FSCTL_TRANSACT_REQ_WORK_ITEM *FspIopRequestWorkItem(FSP_FSCTL_TRANSACT_REQ *
     FSP_FSCTL_TRANSACT_REQ_HEADER *RequestHeader = (PVOID)((PUINT8)Request - sizeof *RequestHeader);
     return RequestHeader->WorkItem;
 }
+VOID FspIopInitialize(VOID);
+VOID FspIopFinalize(VOID);
+VOID FspIopGetLookasideStats(PUINT64 PHits, PUINT64 PMisses);
 NTSTATUS FspIopCreateRequestFunnel(
     PIRP Irp, PUNICODE_STRING FileName, ULONG ExtraSize, FSP_IOP_REQUEST_FINI *RequestFini,
     ULONG Flags, FSP_FSCTL_TRANSACT_REQ **PRequest);
@@ -1265,10 +1271,23 @@ typedef struct
     BOOLEAN RingStopped;
     BOOLEAN RingRundownNeedsReinit;
     UINT32 RingEpochSeq;
+    /* [长期有效] 卷级零开销诊断计数（供 FSP_IOCTL_VOL_DIAG_SNAPSHOT 只读导出） */
+    volatile LONG64 DiagConcurrentWriteHits;
+    volatile LONG64 DiagConcurrentWriteExclusiveFallbacks;
+    volatile LONG64 DiagStandbyEvicted;
+    volatile LONG64 DiagStandbySkipped;
+    volatile LONG64 DiagZeroMdlWriteHits;
+    volatile LONG64 DiagZeroMdlWriteFallbacks;
+    volatile LONG64 DiagInvalidatedFiles;
+    volatile LONG64 DiagFsctlForwarded;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;
 
-/* FSP-Ring v1 内核接口 */
+/* FSP-Ring v2 内核接口 */
+static inline BOOLEAN FspRingIsActive(FSP_FSVOL_DEVICE_EXTENSION *Ext)
+{
+    return 0 != ReadPointerAcquire((PVOID volatile *)&Ext->RingSession);
+}
 BOOLEAN FspRingTryPostIrp(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
     PIRP Irp,
@@ -1285,6 +1304,16 @@ NTSTATUS FspRingDeviceControl(
     PDEVICE_OBJECT FsctlDeviceObject,
     PIRP Irp,
     PIO_STACK_LOCATION IrpSp);
+VOID FspRingSnapshotVolumeStats(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PUINT32 PRingAttached,
+    PLONG PKernelState,
+    FSP_RING_STATS *OutStats);
+NTSTATUS FspFsvolQueryDirectoryCompleteRing(
+    PIRP Irp,
+    NTSTATUS Status,
+    PVOID KernelDirBuf,
+    ULONG BytesTransferred);
 VOID FspRingVolumeStop(
     PDEVICE_OBJECT FsvolDeviceObject,
     BOOLEAN CancelIrps);
@@ -1748,6 +1777,7 @@ typedef struct FSP_FILE_NODE
     ULONG EaChangeCount;
     BOOLEAN TruncateOnClose;
     PVOID StandbySkipDataSection;
+    volatile LONG FilePolicy;           /* FSP_FILE_POLICY_* 单文件级动态策略 */
     FILE_LOCK FileLock;
 #if (NTDDI_VERSION < NTDDI_WIN8)
     OPLOCK Oplock;
@@ -1930,6 +1960,19 @@ ULONG FspFileNodeDirInfoChangeNumber(FSP_FILE_NODE *FileNode)
 {
     return FileNode->DirInfoChangeNumber;
 }
+static inline
+BOOLEAN FspFileNodeAllowsConcurrentNonCachedWrite(
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
+    FSP_FILE_NODE *FileNode)
+{
+    UINT32 Policy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+    if (FlagOn(Policy, FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE))
+        return FALSE;
+    if (FlagOn(Policy, FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE))
+        return TRUE;
+    return 0 != FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite;
+}
+VOID FspFileNodeInvalidateDirInfo(FSP_FILE_NODE *FileNode);
 VOID FspFileNodeInvalidateParentDirInfo(FSP_FILE_NODE *FileNode);
 BOOLEAN FspFileNodeReferenceStreamInfo(FSP_FILE_NODE *FileNode, PCVOID *PBuffer, PULONG PSize);
 VOID FspFileNodeSetStreamInfo(FSP_FILE_NODE *FileNode, PCVOID Buffer, ULONG Size);

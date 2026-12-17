@@ -1086,11 +1086,26 @@ typedef struct _FSP_FILE_SYSTEM_INTERFACE
     VOID (*DispatcherStopped)(FSP_FILE_SYSTEM *FileSystem,
         BOOLEAN Normally);
 
+    /* [长期有效] 原生 FSCTL 扩展回调（Reflink COW 克隆与稀疏文件支持；未注册时默认返回 STATUS_INVALID_DEVICE_REQUEST） */
+    NTSTATUS (*DuplicateExtents)(FSP_FILE_SYSTEM *FileSystem,
+        PVOID SrcFileContext, PVOID DstFileContext,
+        UINT64 SourceFileOffset, UINT64 TargetFileOffset, UINT64 ByteCount, UINT32 Flags,
+        FSP_FSCTL_FILE_INFO *DstFileInfo);
+    NTSTATUS (*SetSparse)(FSP_FILE_SYSTEM *FileSystem,
+        PVOID FileContext, BOOLEAN SetSparse,
+        FSP_FSCTL_FILE_INFO *FileInfo);
+    NTSTATUS (*SetZeroData)(FSP_FILE_SYSTEM *FileSystem,
+        PVOID FileContext, UINT64 FileOffset, UINT64 BeyondFinalZero,
+        FSP_FSCTL_FILE_INFO *FileInfo);
+    NTSTATUS (*QueryAllocatedRanges)(FSP_FILE_SYSTEM *FileSystem,
+        PVOID FileContext, UINT64 FileOffset, UINT64 Length,
+        PVOID OutputBuffer, ULONG OutputLength, PULONG PBytesTransferred);
+
     /*
      * This ensures that this interface will always contain 64 function pointers.
      * Please update when changing the interface as it is important for future compatibility.
      */
-    NTSTATUS (*Reserved[31])();
+    NTSTATUS (*Reserved[27])();
 } FSP_FILE_SYSTEM_INTERFACE;
 FSP_FSCTL_STATIC_ASSERT(sizeof(FSP_FILE_SYSTEM_INTERFACE) == 64 * sizeof(NTSTATUS (*)()),
     "FSP_FILE_SYSTEM_INTERFACE must have 64 entries.");
@@ -2182,9 +2197,52 @@ FSP_API NTSTATUS FspVersion(PUINT32 PVersion);
 FSP_API PWSTR FspSxsIdent(VOID);
 
 /*
- * FSP-Ring v1 user-mode client API (optional; zero impact on FSP_FILE_SYSTEM ABI)
+ * FSP-Ring v2 user-mode client & volume control extension API
  */
 typedef struct _FSP_RING_CLIENT FSP_RING_CLIENT;
+
+typedef struct _FSP_RING_SQE_INFO
+{
+    UINT64 RequestId;
+    UINT32 QueueId;
+    UINT32 Kind;
+    UINT32 Flags;
+    UINT32 CallerPid;
+    UINT8  IoPriorityHint;
+    UINT8  Reserved0[3];
+} FSP_RING_SQE_INFO;
+
+typedef struct _FSP_RING_ASYNC_CONTEXT
+{
+    FSP_RING_CLIENT *Client;
+    UINT64 RequestId;
+    UINT32 QueueId;
+    UINT32 Kind;
+    UINT32 Flags;
+    UINT32 CallerPid;
+    UINT8  IoPriorityHint;
+    UINT8  Reserved0[3];
+    PVOID  FileContext;
+    PVOID  DataBuffer;
+    UINT64 Offset;
+    UINT32 Length;
+    UINT32 Key;
+    UINT32 ConstrainedIo;
+    UINT32 FileInformationClass;
+    PWSTR  Pattern;
+    PWSTR  Marker;
+    UINT32 QueryFlags;
+    UINT32 Reserved1;
+} FSP_RING_ASYNC_CONTEXT;
+
+/* 返回 TRUE 表示回调已接管异步生命周期，将在任意线程调用 FspRingCompleteAsync/FspRingSubmitCqesAsync；
+ * 返回 FALSE 表示交回默认同步内联执行。 */
+typedef BOOLEAN (*FSP_RING_ASYNC_HANDLER)(
+    FSP_RING_CLIENT *Client,
+    const FSP_RING_SQE *Sqe,
+    const FSP_RING_ASYNC_CONTEXT *Ctx,
+    PVOID HandlerContext);
+
 typedef struct _FSP_RING_CLIENT_CONFIG
 {
     UINT32 QueueCount;
@@ -2192,8 +2250,11 @@ typedef struct _FSP_RING_CLIENT_CONFIG
     UINT32 CqDepth;
     UINT32 SmallSlotCount;
     UINT32 LargeSlotCount;
+    UINT32 AuxSlotCount;
     UINT32 FaultInjectBadCqe;
     UINT32 MaxPullBatch;
+    FSP_RING_ASYNC_HANDLER AsyncHandler;
+    PVOID AsyncHandlerContext;
 } FSP_RING_CLIENT_CONFIG;
 
 FSP_API NTSTATUS FspRingQueryCaps(HANDLE VolumeHandle, FSP_RING_CAPS *Caps);
@@ -2205,6 +2266,25 @@ FSP_API NTSTATUS FspRingClientStart(FSP_RING_CLIENT *Client);
 FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *FinalStats);
 FSP_API VOID FspRingClientDelete(FSP_RING_CLIENT *Client);
 FSP_API NTSTATUS FspRingClientGetStats(FSP_RING_CLIENT *Client, FSP_RING_STATS *Stats);
+FSP_API NTSTATUS FspRingCompleteAsync(
+    FSP_RING_CLIENT *Client,
+    UINT32 CqeQueueId,
+    const FSP_RING_CQE *Cqe,
+    BOOLEAN FlushDoorbell);
+FSP_API NTSTATUS FspRingSubmitCqesAsync(
+    FSP_RING_CLIENT *Client,
+    UINT32 CqeQueueId,
+    const FSP_RING_CQE *Cqes,
+    UINT32 Count,
+    BOOLEAN FlushDoorbell);
+FSP_API BOOLEAN FspRingGetCurrentSqeInfo(FSP_RING_SQE_INFO *OutInfo);
+FSP_API NTSTATUS FspFileSystemInvalidateFileCache(
+    FSP_FILE_SYSTEM *FileSystem,
+    const FSP_INVALIDATE_FILE_CACHE_IN *In,
+    FSP_INVALIDATE_FILE_CACHE_OUT *Out);
+FSP_API NTSTATUS FspFileSystemGetVolDiagSnapshot(
+    FSP_FILE_SYSTEM *FileSystem,
+    FSP_VOL_DIAG_SNAPSHOT *Snapshot);
 
 /*
  * Delay load

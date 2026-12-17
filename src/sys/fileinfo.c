@@ -2044,6 +2044,12 @@ static NTSTATUS FspFsvolSetInformation(
 
     ASSERT(FileNode == FileDesc->FileNode);
 
+    /* 单文件只读快照策略直接拒绝截断与分配大小变更 */
+    if ((FileAllocationInformation == FileInformationClass ||
+         FileEndOfFileInformation == FileInformationClass) &&
+        FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
 retry:
     FspFileNodeAcquireExclusive(FileNode, Full);
 

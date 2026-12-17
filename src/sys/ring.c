@@ -1,21 +1,19 @@
 /**
  * @file sys/ring.c
  *
- * [长期有效] FSP-Ring v1.3 内核态混合 Pull 传输实现（批次 2D）：
- *   共享 PendingCsq (Pull SQ) + LIFO 空闲工作线程栈唤醒 + 每工作线程独立 CQ/Slot/Inflight + FastIo 2 跳批量拉取。
+ * [长期有效] FSP-Ring v2 (0x00020000) 内核态共享内存传输与卷级控制面扩展实现：
+ *   - 共享 PendingCsq (Pull SQ) + LIFO 热工作线程唤醒 + 真异步乱序跨队列 CQE 完成；
+ *   - 6 类高频操作路由：Read / Write (<= 1 MiB, 支持免 MDL 客户端安全直拷) / QueryInformation /
+ *     FlushBuffers / SetInformation (Basic/Allocation/EndOfFile) / QueryDirectory (AuxArena 零裸指针零双读)；
+ *   - SQE 语义透传：WriteThrough (FUA) / IoPriorityHint / PagingIo / TopLevel / CallerPid；
+ *   - 卷级控制面扩展：FSP_IOCTL_INVALIDATE_FILE_CACHE（安全查表精准失效）与 FSP_IOCTL_VOL_DIAG_SNAPSHOT（零唤醒只读快照）。
  *
  * 硬不变式摘要：
- *   - RING-01: 内核私有 FSP_RING_SESSION / FSP_RING_QUEUE 保存权威元数据与 PublishedSqTail；
- *              CQE 批量单次快照复制到内核栈后逐字段校验（含 Epoch/QueueId/Gen/Slot/保留位），绝不 Double-Fetch。
- *   - RING-02: StateAndGen 单字原子 CAS + CANCELING 独占过渡态 + 代际绑定 CqeReturnedGen 保障 IRP 唯一终结
- *              与 DataSlot 安全归还。
- *   - RING-03: 单一驱动自有 Section + 锁定 MDL (MdlMappingNoExecute, PAGE_READWRITE)；
- *              卷级每核 Cache-Aware Rundown (PublishRundown + DoorbellRundown) 替代热路径全局自旋锁；
- *              轻量 ProcessWatchdog 线程零热路径开销监测 OwnerProcess 终止与 FAULTED，支持重复句柄强杀毫秒级回收。
- *   - RING-04: 共享 PendingCsq + PendingLock 内原子 LIFO IdleStack（零轻载空转、零饱和态客户端唤醒风暴、零丢唤醒），
- *              每工作线程独立 5-CL 环头、Sq/Cq、Small/Large 槽池、SqLock/CqLock/PoolLock、内核私有 WakeEvent 与热路径计数器；
- *              全局零嵌套自旋锁（PendingLock / SqLock / CqLock / PoolLock 均为叶锁）。
- *   - RING-08: 仅路由 Read / Write (<= 1 MiB) / QueryInformation；其余与未附着时零开销走既有 IOQ。
+ *   - RING-01: 内核私有权威布局与 PublishedSqTail；CQE 批量单次快照复制到内核栈逐字段校验，绝不 Double-Fetch；
+ *              QueryDirectory 输出同样单次快照至内核私有缓冲后再解析，杜绝用户态 TOCTOU。
+ *   - RING-02: StateAndGen 单字原子 CAS + CANCELING 独占过渡态 + 跨队列归还 DataSlotOwnerQueue 保障 IRP 唯一终结与槽安全归还。
+ *   - RING-03: 免 MDL 写仅在客户端线程 PASSIVE_LEVEL 持 PublishRundown 下经 ProbeForRead + try/except 直拷至预留槽；
+ *              任何跨线程延迟或回退路径必须在客户端线程先行 FspLockUserBuffer，绝不在非客户端进程解引用 UserBuffer。
  *   - RING-12: 全部内核分配使用 NonPagedPoolNx / FspAllocNonPaged，全版本兼容 HVCI。
  */
 
@@ -31,16 +29,38 @@
 #define FSP_RING_ENTRY_PREPARING            1U
 #define FSP_RING_ENTRY_INFLIGHT             2U
 #define FSP_RING_ENTRY_COMPLETING           3U
-#define FSP_RING_ENTRY_CANCELING            4U /* 取消独占过渡态：摘取并唯一终结 IRP，禁止并发归槽（RINGPOC-02） */
-#define FSP_RING_ENTRY_CANCELED_WAIT_CQE    5U /* 已终结 IRP，仅保留 DataSlot 等待匹配迟到 CQE 归还 */
-#define FSP_RING_ENTRY_CANCELING_CQE_SEEN   6U /* RING2D-04：CANCELING 窗口内同代 CQE 已先到达，单字 CAS 消去 ABA */
+#define FSP_RING_ENTRY_CANCELING            4U
+#define FSP_RING_ENTRY_CANCELED_WAIT_CQE    5U
+#define FSP_RING_ENTRY_CANCELING_CQE_SEEN   6U
 
-#define FSP_RING_CQ_DRAIN_BATCH             8U /* 单批在 CqLock 下弹出 8 * 128 B = 1 KiB 至内核栈，锁外 PASSIVE 完成 */
+#define FSP_RING_CQ_DRAIN_BATCH             8U
+#define FSP_RING_SLOT_KIND_PRECOPIED        4U /* 仅内核内部 PendingCsq 标记：客户端已完成免 MDL 直拷且自带 DataSlot */
+
+#define FSP_RING_PRECOPY_TAG_BIT            0x80000000U
+static inline PVOID FspRingPackPreCopyTag(UINT32 SlotKind, UINT32 OwnerQ, UINT32 SlotId)
+{
+    return (PVOID)(UINT_PTR)(FSP_RING_PRECOPY_TAG_BIT |
+        ((SlotKind & 0x3U) << 24) |
+        ((OwnerQ & 0xFFU) << 16) |
+        (SlotId & 0xFFFFU));
+}
+static inline BOOLEAN FspRingUnpackPreCopyTag(
+    PVOID Tag, UINT32 *PSlotKind, UINT32 *POwnerQ, UINT32 *PSlotId)
+{
+    UINT32 V = (UINT32)(UINT_PTR)Tag;
+    if (0 == (V & FSP_RING_PRECOPY_TAG_BIT))
+        return FALSE;
+    *PSlotKind = (V >> 24) & 0x3U;
+    *POwnerQ = (V >> 16) & 0xFFU;
+    *PSlotId = V & 0xFFFFU;
+    return TRUE;
+}
 
 typedef struct _FSP_RING_PEEK_FILTER
 {
     BOOLEAN AllowSmall;
     BOOLEAN AllowLarge;
+    BOOLEAN AllowAux;
     BOOLEAN SawIneligible;
 } FSP_RING_PEEK_FILTER;
 
@@ -53,6 +73,8 @@ typedef struct _FSP_RING_INFLIGHT_ENTRY
     UINT32 ExpectedLength;
     UINT32 DataSlotId;
     UINT32 DataSlotKind;
+    UINT32 DataSlotOwnerQueue;
+    UINT32 Pad0;
     UINT64 DataOffset;
     UINT64 RequestId;
     PIRP Irp;
@@ -65,6 +87,7 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     UINT64 QueueBaseOffset;
     UINT64 SmallSlotsBaseOffset;
     UINT64 LargeSlotsBaseOffset;
+    UINT64 AuxSlotsBaseOffset;
 
     /* 共享区本工作线程内核指针（指向锁定非分页系统映射） */
     FSP_RING_QUEUE_HEADER *Header;
@@ -82,7 +105,7 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     UINT32 LocalCqHead;
     UINT32 LastSeenCqTail;
 
-    /* 本工作线程独立 O(1) 资源池（Inflight / SmallSlot / LargeSlot） */
+    /* 本工作线程独立 O(1) 资源池（Inflight / SmallSlot / LargeSlot / AuxSlot） */
     KSPIN_LOCK PoolLock;
     FSP_RING_INFLIGHT_ENTRY *Inflight;
     UINT32 *FreeInflightStack;
@@ -91,6 +114,8 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     UINT32 FreeSmallTop;
     UINT32 *FreeLargeStack;
     UINT32 FreeLargeTop;
+    UINT32 *FreeAuxStack;
+    UINT32 FreeAuxTop;
 
     /* 本工作线程内核私有自动复位唤醒事件（由 PendingLock 下 LIFO IdleStack 精确唤醒） */
     KEVENT WakeEvent;
@@ -98,11 +123,14 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     volatile LONG SlotReturnEpoch;
     BOOLEAN Initialized;
 
-    /* 本工作线程独立热路径可观测计数器（避免跨工作线程 Cache Line False Sharing） */
+    /* 本工作线程独立热路径可观测计数器 */
     volatile LONG64 RingRequestsRouted;
     volatile LONG64 ReadRequestsRouted;
     volatile LONG64 WriteRequestsRouted;
     volatile LONG64 QueryInfoRequestsRouted;
+    volatile LONG64 FlushRequestsRouted;
+    volatile LONG64 SetInfoRequestsRouted;
+    volatile LONG64 QueryDirRequestsRouted;
     volatile LONG64 RingCompletions;
     volatile LONG64 RingCancelled;
     volatile LONG64 DoorbellCalls;
@@ -112,6 +140,7 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     volatile LONG64 InvalidCqeDropped;
     volatile LONG64 UserWakeupsSignaled;
     volatile LONG64 KernelWakeupsSignaled;
+    volatile LONG64 CrossQueueCqeCompletions;
     volatile LONG ActiveInflight;
 } FSP_RING_QUEUE;
 
@@ -143,7 +172,7 @@ typedef struct _FSP_RING_SESSION
     BOOLEAN WorkerIsIdle[FSP_RING_MAX_QUEUES];
     KEVENT StopWaitEvent;
 
-    /* 预分配嵌入式异步清理工作项（RINGPOC-04，进程死亡路径零动态分配） */
+    /* 预分配嵌入式异步清理工作项 */
     WORK_QUEUE_ITEM AsyncCleanupWorkItem;
 
     /* 共享内存 Section / 锁定内核视图 / 用户态视图 */
@@ -163,6 +192,7 @@ typedef struct _FSP_RING_SESSION
     UINT32 CqMask;
     UINT32 SmallSlotCount;
     UINT32 LargeSlotCount;
+    UINT32 AuxSlotCount;
     UINT32 MaxInflight;
     UINT32 MaxPullBatch;
     UINT64 QueueStride;
@@ -172,10 +202,15 @@ typedef struct _FSP_RING_SESSION
     UINT64 CqOffset;
     UINT64 SmallSlotsOffset;
     UINT64 LargeSlotsOffset;
+    UINT64 AuxSlotsOffset;
 
-    /* 全局只读统计镜像指针（Queue 0 Page 0）与非队列级回退计数 */
+    /* 全局只读统计镜像指针（Queue 0 Page 0）与会话级计数器 */
     FSP_RING_STATS *SharedStats;
     volatile LONG64 FallbackCount;
+    volatile LONG64 ZeroMdlWriteHits;
+    volatile LONG64 ZeroMdlWriteFallbacks;
+    volatile LONG TotalActiveInflight;
+    volatile LONG AsyncInflightPeak;
 
     /* 轻量级守护进程存活/故障看门狗线程（热路径零唤醒） */
     KEVENT WatchdogStopEvent;
@@ -267,6 +302,8 @@ static VOID FspRingSessionRelease(FSP_RING_SESSION *Session)
                 FspFree(Q->FreeSmallStack);
             if (0 != Q->FreeLargeStack)
                 FspFree(Q->FreeLargeStack);
+            if (0 != Q->FreeAuxStack)
+                FspFree(Q->FreeAuxStack);
         }
         FspFree(Session->QueuesRaw);
     }
@@ -362,35 +399,44 @@ static VOID FspRingEnterFaulted(FSP_RING_SESSION *Session)
     KeSetEvent(&Session->FaultedEvent, IO_NO_INCREMENT, FALSE);
 }
 
-/* 校验单次快照 LocalCqe 全部基础与操作体保留字段为 0（RINGPOC-05） */
+/* 校验单次快照 LocalCqe 全部基础与操作体保留字段为 0（覆盖 v2 全部 6 类操作） */
 static BOOLEAN FspRingValidateCqeLayout(const FSP_RING_CQE *Cqe)
 {
     if (0 != Cqe->Reserved0 ||
         0 != (Cqe->Flags & ~FSP_RING_CQE_FLAG_HAS_FILE_INFO))
         return FALSE;
 
-    if (FspFsctlTransactReadKind == Cqe->Kind)
+    if (FspFsctlTransactReadKind == Cqe->Kind ||
+        FspFsctlTransactQueryDirectoryKind == Cqe->Kind)
     {
         for (UINT32 i = 0; i < 12; i++)
             if (0 != Cqe->Op.Read.Reserved[i])
                 return FALSE;
         return TRUE;
     }
-    if (FspFsctlTransactWriteKind == Cqe->Kind)
+    if (FspFsctlTransactWriteKind == Cqe->Kind ||
+        FspFsctlTransactQueryInformationKind == Cqe->Kind ||
+        FspFsctlTransactFlushBuffersKind == Cqe->Kind ||
+        FspFsctlTransactSetInformationKind == Cqe->Kind)
     {
         for (UINT32 i = 0; i < 3; i++)
             if (0 != Cqe->Op.Write.Reserved[i])
                 return FALSE;
         return TRUE;
     }
-    if (FspFsctlTransactQueryInformationKind == Cqe->Kind)
-    {
-        for (UINT32 i = 0; i < 3; i++)
-            if (0 != Cqe->Op.QueryInformation.Reserved[i])
-                return FALSE;
-        return TRUE;
-    }
     return FALSE;
+}
+
+static inline VOID FspRingTrackInflightPeak(FSP_RING_SESSION *Session, LONG CurTotal)
+{
+    for (;;)
+    {
+        LONG Peak = ReadAcquire(&Session->AsyncInflightPeak);
+        if (CurTotal <= Peak)
+            return;
+        if (InterlockedCompareExchange(&Session->AsyncInflightPeak, CurTotal, Peak) == Peak)
+            return;
+    }
 }
 
 static BOOLEAN FspRingIsPowerOfTwo(UINT32 Value)
@@ -402,6 +448,9 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
 {
     RtlZeroMemory(OutStats, sizeof(*OutStats));
     OutStats->FallbackCount = (UINT64)InterlockedCompareExchange64(&Session->FallbackCount, 0, 0);
+    OutStats->ZeroMdlWriteHits = (UINT64)InterlockedCompareExchange64(&Session->ZeroMdlWriteHits, 0, 0);
+    OutStats->ZeroMdlWriteFallbacks = (UINT64)InterlockedCompareExchange64(&Session->ZeroMdlWriteFallbacks, 0, 0);
+    OutStats->AsyncInflightPeak = (UINT32)ReadAcquire(&Session->AsyncInflightPeak);
     OutStats->QueueCount = Session->QueueCount;
 
     if (0 == Session->Queues)
@@ -413,10 +462,12 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
         KIRQL Irql;
         UINT32 SmallInUse;
         UINT32 LargeInUse;
+        UINT32 AuxInUse;
 
         KeAcquireSpinLock(&Q->PoolLock, &Irql);
         SmallInUse = Session->SmallSlotCount - Q->FreeSmallTop;
         LargeInUse = Session->LargeSlotCount - Q->FreeLargeTop;
+        AuxInUse = Session->AuxSlotCount - Q->FreeAuxTop;
         KeReleaseSpinLock(&Q->PoolLock, Irql);
 
         UINT64 qRouted = (UINT64)InterlockedCompareExchange64(&Q->RingRequestsRouted, 0, 0);
@@ -427,6 +478,9 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
         OutStats->ReadRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->ReadRequestsRouted, 0, 0);
         OutStats->WriteRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->WriteRequestsRouted, 0, 0);
         OutStats->QueryInfoRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->QueryInfoRequestsRouted, 0, 0);
+        OutStats->FlushRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->FlushRequestsRouted, 0, 0);
+        OutStats->SetInfoRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->SetInfoRequestsRouted, 0, 0);
+        OutStats->QueryDirRequestsRouted += (UINT64)InterlockedCompareExchange64(&Q->QueryDirRequestsRouted, 0, 0);
         OutStats->RingCompletions += (UINT64)InterlockedCompareExchange64(&Q->RingCompletions, 0, 0);
         OutStats->RingCancelled += (UINT64)InterlockedCompareExchange64(&Q->RingCancelled, 0, 0);
         OutStats->DoorbellCalls += (UINT64)InterlockedCompareExchange64(&Q->DoorbellCalls, 0, 0);
@@ -436,10 +490,43 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
         OutStats->InvalidCqeDropped += (UINT64)InterlockedCompareExchange64(&Q->InvalidCqeDropped, 0, 0);
         OutStats->UserWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->UserWakeupsSignaled, 0, 0);
         OutStats->KernelWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->KernelWakeupsSignaled, 0, 0);
+        OutStats->CrossQueueCqeCompletions += (UINT64)InterlockedCompareExchange64(&Q->CrossQueueCqeCompletions, 0, 0);
         OutStats->ActiveInflight += (UINT32)InterlockedCompareExchange(&Q->ActiveInflight, 0, 0);
         OutStats->SmallSlotsInUse += SmallInUse;
         OutStats->LargeSlotsInUse += LargeInUse;
+        OutStats->AuxSlotsInUse += AuxInUse;
     }
+}
+
+VOID FspRingSnapshotVolumeStats(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PUINT32 PRingAttached,
+    PLONG PKernelState,
+    FSP_RING_STATS *OutStats)
+{
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
+    if (0 != OutStats)
+        RtlZeroMemory(OutStats, sizeof(*OutStats));
+    if (0 != PRingAttached)
+        *PRingAttached = 0;
+    if (0 != PKernelState)
+        *PKernelState = FSP_RING_STATE_DETACHED;
+
+    if (!Ext->InitDoneRing)
+        return;
+
+    FSP_RING_SESSION *Session = FspRingAcquirePublishRef(Ext);
+    if (0 == Session)
+        return;
+
+    if (0 != PRingAttached)
+        *PRingAttached = 1;
+    if (0 != PKernelState)
+        *PKernelState = ReadAcquire(&Session->State);
+    if (0 != OutStats)
+        FspRingSnapshotStats(Session, OutStats);
+
+    FspRingReleasePublishRef(Ext);
 }
 
 static VOID FspRingMirrorStats(FSP_RING_SESSION *Session)
@@ -502,6 +589,48 @@ static VOID FspRingPendingRemoveIrp(PIO_CSQ Csq, PIRP Irp)
     InterlockedDecrement(&Session->PendingCount);
 }
 
+static VOID FspRingReturnDataSlot(
+    FSP_RING_SESSION *Session,
+    UINT32 OwnerQueueId,
+    UINT32 DataSlotKind,
+    UINT32 DataSlotId)
+{
+    if (FSP_RING_SLOT_KIND_NONE == DataSlotKind ||
+        FSP_RING_SLOT_NONE == DataSlotId ||
+        0 == Session->Queues ||
+        OwnerQueueId >= Session->QueueCount)
+        return;
+
+    FSP_RING_QUEUE *OwnerQ = &Session->Queues[OwnerQueueId];
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&OwnerQ->PoolLock, &Irql);
+    if (FSP_RING_SLOT_KIND_SMALL == DataSlotKind && DataSlotId < Session->SmallSlotCount)
+        OwnerQ->FreeSmallStack[OwnerQ->FreeSmallTop++] = DataSlotId;
+    else if (FSP_RING_SLOT_KIND_LARGE == DataSlotKind && DataSlotId < Session->LargeSlotCount)
+        OwnerQ->FreeLargeStack[OwnerQ->FreeLargeTop++] = DataSlotId;
+    else if (FSP_RING_SLOT_KIND_AUX == DataSlotKind && DataSlotId < Session->AuxSlotCount)
+        OwnerQ->FreeAuxStack[OwnerQ->FreeAuxTop++] = DataSlotId;
+    KeReleaseSpinLock(&OwnerQ->PoolLock, Irql);
+
+    InterlockedIncrement(&OwnerQ->SlotReturnEpoch);
+}
+
+static VOID FspRingReleasePreCopySlotFromIrp(FSP_RING_SESSION *Session, PIRP Irp)
+{
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
+    if (0 == Request)
+        return;
+
+    PVOID Tag = FspIopRequestContext(Request, FspIopRequestExtraContext);
+    UINT32 SlotKind = 0, OwnerQ = 0, SlotId = 0;
+    if (FspRingUnpackPreCopyTag(Tag, &SlotKind, &OwnerQ, &SlotId))
+    {
+        FspIopRequestContext(Request, FspIopRequestExtraContext) = 0;
+        FspRingReturnDataSlot(Session, OwnerQ, SlotKind, SlotId);
+    }
+}
+
 static PIRP FspRingPendingPeekNextIrp(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext)
 {
     FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, PendingCsq);
@@ -517,8 +646,10 @@ static PIRP FspRingPendingPeekNextIrp(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext)
 
         UINT32 SlotKind = FspRingGetIrpSlotKind(Cand);
         if (FSP_RING_SLOT_KIND_NONE == SlotKind ||
+            FSP_RING_SLOT_KIND_PRECOPIED == SlotKind ||
             (FSP_RING_SLOT_KIND_SMALL == SlotKind && Filter->AllowSmall) ||
-            (FSP_RING_SLOT_KIND_LARGE == SlotKind && Filter->AllowLarge))
+            (FSP_RING_SLOT_KIND_LARGE == SlotKind && Filter->AllowLarge) ||
+            (FSP_RING_SLOT_KIND_AUX == SlotKind && Filter->AllowAux))
         {
             return Cand;
         }
@@ -546,7 +677,8 @@ static VOID FspRingPendingReleaseLock(PIO_CSQ Csq, _IRQL_restores_ KIRQL Irql)
 
 static VOID FspRingPendingCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp)
 {
-    UNREFERENCED_PARAMETER(Csq);
+    FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, PendingCsq);
+    FspRingReleasePreCopySlotFromIrp(Session, Irp);
     FspIopCompleteCanceledIrp(Irp);
 }
 
@@ -554,7 +686,8 @@ static VOID FspRingPendingCompleteCanceledIrp(PIO_CSQ Csq, PIRP Irp)
 static BOOLEAN FspRingHasEligiblePendingLocked(
     FSP_RING_SESSION *Session,
     BOOLEAN AllowSmall,
-    BOOLEAN AllowLarge)
+    BOOLEAN AllowLarge,
+    BOOLEAN AllowAux)
 {
     PLIST_ENTRY Head = &Session->PendingList;
     for (PLIST_ENTRY Entry = Head->Flink; Entry != Head; Entry = Entry->Flink)
@@ -562,8 +695,10 @@ static BOOLEAN FspRingHasEligiblePendingLocked(
         PIRP Cand = CONTAINING_RECORD(Entry, IRP, Tail.Overlay.ListEntry);
         UINT32 SlotKind = FspRingGetIrpSlotKind(Cand);
         if (FSP_RING_SLOT_KIND_NONE == SlotKind ||
+            FSP_RING_SLOT_KIND_PRECOPIED == SlotKind ||
             (FSP_RING_SLOT_KIND_SMALL == SlotKind && AllowSmall) ||
-            (FSP_RING_SLOT_KIND_LARGE == SlotKind && AllowLarge))
+            (FSP_RING_SLOT_KIND_LARGE == SlotKind && AllowLarge) ||
+            (FSP_RING_SLOT_KIND_AUX == SlotKind && AllowAux))
             return TRUE;
     }
     return FALSE;
@@ -601,13 +736,98 @@ static VOID FspRingCancelPendingIrps(FSP_RING_SESSION *Session)
     PIRP Irp;
     while (0 != (Irp = IoCsqRemoveNextIrp(&Session->PendingCsq, 0)))
     {
+        FspRingReleasePreCopySlotFromIrp(Session, Irp);
         if (0 != Session->Queues && Session->Queues[0].Initialized)
             InterlockedIncrement64(&Session->Queues[0].RingCancelled);
         FspIopCompleteCanceledIrp(Irp);
     }
 }
 
-/* ==================== 每队列独立资源池：一次性预留与释放 (RING-02) ==================== */
+/* ==================== 每队列独立资源池：一次性预留与跨队列安全释放 (RING-02) ==================== */
+
+static BOOLEAN FspRingTryReserveDataSlotAnyQueue(
+    FSP_RING_SESSION *Session,
+    UINT32 SlotKind,
+    UINT32 *POwnerQ,
+    UINT32 *PSlotId,
+    UINT64 *PDataOffset)
+{
+    UINT32 StartQ = KeGetCurrentProcessorNumber() % Session->QueueCount;
+    for (UINT32 n = 0; n < Session->QueueCount; n++)
+    {
+        UINT32 q = (StartQ + n) % Session->QueueCount;
+        FSP_RING_QUEUE *Q = &Session->Queues[q];
+        KIRQL Irql;
+
+        KeAcquireSpinLock(&Q->PoolLock, &Irql);
+        if (FSP_RING_SLOT_KIND_SMALL == SlotKind && 0 < Q->FreeSmallTop)
+        {
+            UINT32 id = Q->FreeSmallStack[--Q->FreeSmallTop];
+            KeReleaseSpinLock(&Q->PoolLock, Irql);
+            *POwnerQ = q;
+            *PSlotId = id;
+            *PDataOffset = Q->SmallSlotsBaseOffset + (UINT64)id * FSP_RING_SMALL_SLOT_SIZE;
+            return TRUE;
+        }
+        if (FSP_RING_SLOT_KIND_LARGE == SlotKind && 0 < Q->FreeLargeTop)
+        {
+            UINT32 id = Q->FreeLargeStack[--Q->FreeLargeTop];
+            KeReleaseSpinLock(&Q->PoolLock, Irql);
+            *POwnerQ = q;
+            *PSlotId = id;
+            *PDataOffset = Q->LargeSlotsBaseOffset + (UINT64)id * FSP_RING_LARGE_SLOT_SIZE;
+            return TRUE;
+        }
+        KeReleaseSpinLock(&Q->PoolLock, Irql);
+    }
+    return FALSE;
+}
+
+static BOOLEAN FspRingReserveEntryForPreCopied(
+    FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
+    UINT32 Kind,
+    UINT32 Length,
+    UINT32 DataSlotKind,
+    UINT32 DataSlotOwnerQ,
+    UINT32 DataSlotId,
+    FSP_RING_INFLIGHT_ENTRY **PEntry)
+{
+    KIRQL Irql;
+    FSP_RING_QUEUE *OwnerQ = &Session->Queues[DataSlotOwnerQ];
+    UINT64 DataOffset = (FSP_RING_SLOT_KIND_SMALL == DataSlotKind) ?
+        (OwnerQ->SmallSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_SMALL_SLOT_SIZE) :
+        (OwnerQ->LargeSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_LARGE_SLOT_SIZE);
+
+    *PEntry = 0;
+
+    KeAcquireSpinLock(&Queue->PoolLock, &Irql);
+    if (0 == Queue->FreeInflightTop)
+    {
+        KeReleaseSpinLock(&Queue->PoolLock, Irql);
+        return FALSE;
+    }
+
+    UINT32 EntryIdx = Queue->FreeInflightStack[--Queue->FreeInflightTop];
+    FSP_RING_INFLIGHT_ENTRY *Entry = &Queue->Inflight[EntryIdx];
+    Entry->Generation = (Entry->Generation + 1U) & 0xFFFFFFU;
+    if (0 == Entry->Generation)
+        Entry->Generation = 1U;
+    Entry->ExpectedKind = Kind;
+    Entry->ExpectedLength = Length;
+    Entry->DataSlotId = DataSlotId;
+    Entry->DataSlotKind = DataSlotKind;
+    Entry->DataSlotOwnerQueue = DataSlotOwnerQ;
+    Entry->DataOffset = DataOffset;
+    Entry->RequestId = FspRingMakeRequestId(Session->Epoch, Queue->QueueId, Entry->Generation, EntryIdx);
+    Entry->Irp = 0;
+    InterlockedExchange(&Entry->StateAndGen,
+        FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_PREPARING, Entry->Generation));
+    KeReleaseSpinLock(&Queue->PoolLock, Irql);
+
+    *PEntry = Entry;
+    return TRUE;
+}
 
 static BOOLEAN FspRingReserveEntryAndSlot(
     FSP_RING_SESSION *Session,
@@ -633,6 +853,10 @@ static BOOLEAN FspRingReserveEntryAndSlot(
             SlotKind = FSP_RING_SLOT_KIND_LARGE;
         else
             return FALSE;
+    }
+    else if (FspFsctlTransactQueryDirectoryKind == Kind)
+    {
+        SlotKind = FSP_RING_SLOT_KIND_AUX;
     }
 
     KeAcquireSpinLock(&Queue->PoolLock, &Irql);
@@ -663,6 +887,16 @@ static BOOLEAN FspRingReserveEntryAndSlot(
         DataSlotId = Queue->FreeLargeStack[--Queue->FreeLargeTop];
         DataOffset = Queue->LargeSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_LARGE_SLOT_SIZE;
     }
+    else if (FSP_RING_SLOT_KIND_AUX == SlotKind)
+    {
+        if (0 == Queue->FreeAuxTop)
+        {
+            KeReleaseSpinLock(&Queue->PoolLock, Irql);
+            return FALSE;
+        }
+        DataSlotId = Queue->FreeAuxStack[--Queue->FreeAuxTop];
+        DataOffset = Queue->AuxSlotsBaseOffset + (UINT64)DataSlotId * FSP_RING_AUX_SLOT_SIZE;
+    }
 
     EntryIdx = Queue->FreeInflightStack[--Queue->FreeInflightTop];
     Entry = &Queue->Inflight[EntryIdx];
@@ -673,6 +907,7 @@ static BOOLEAN FspRingReserveEntryAndSlot(
     Entry->ExpectedLength = Length;
     Entry->DataSlotId = DataSlotId;
     Entry->DataSlotKind = SlotKind;
+    Entry->DataSlotOwnerQueue = Queue->QueueId;
     Entry->DataOffset = DataOffset;
     Entry->RequestId = FspRingMakeRequestId(Session->Epoch, Queue->QueueId, Entry->Generation, EntryIdx);
     Entry->Irp = 0;
@@ -693,29 +928,42 @@ static VOID FspRingReleaseEntryAndSlot(
     KIRQL Irql;
     UINT32 DataSlotKind = Entry->DataSlotKind;
     UINT32 DataSlotId = Entry->DataSlotId;
+    UINT32 DataSlotOwnerQ = Entry->DataSlotOwnerQueue;
     UINT32 SlotIndex = Entry->SlotIndex;
     UINT32 Gen = Entry->Generation;
 
     Entry->Irp = 0;
     Entry->DataSlotId = FSP_RING_SLOT_NONE;
     Entry->DataSlotKind = FSP_RING_SLOT_KIND_NONE;
+    Entry->DataSlotOwnerQueue = Queue->QueueId;
     Entry->DataOffset = 0;
     Entry->ExpectedKind = 0;
     Entry->ExpectedLength = 0;
 
+    BOOLEAN SameQueueSlot = (FSP_RING_SLOT_KIND_NONE != DataSlotKind && DataSlotOwnerQ == Queue->QueueId);
+
     KeAcquireSpinLock(&Queue->PoolLock, &Irql);
 
     InterlockedExchange(&Entry->StateAndGen, FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_FREE, Gen));
-    if (FSP_RING_SLOT_KIND_SMALL == DataSlotKind && DataSlotId < Session->SmallSlotCount)
-        Queue->FreeSmallStack[Queue->FreeSmallTop++] = DataSlotId;
-    else if (FSP_RING_SLOT_KIND_LARGE == DataSlotKind && DataSlotId < Session->LargeSlotCount)
-        Queue->FreeLargeStack[Queue->FreeLargeTop++] = DataSlotId;
+    if (SameQueueSlot)
+    {
+        if (FSP_RING_SLOT_KIND_SMALL == DataSlotKind && DataSlotId < Session->SmallSlotCount)
+            Queue->FreeSmallStack[Queue->FreeSmallTop++] = DataSlotId;
+        else if (FSP_RING_SLOT_KIND_LARGE == DataSlotKind && DataSlotId < Session->LargeSlotCount)
+            Queue->FreeLargeStack[Queue->FreeLargeTop++] = DataSlotId;
+        else if (FSP_RING_SLOT_KIND_AUX == DataSlotKind && DataSlotId < Session->AuxSlotCount)
+            Queue->FreeAuxStack[Queue->FreeAuxTop++] = DataSlotId;
+    }
 
     Queue->FreeInflightStack[Queue->FreeInflightTop++] = SlotIndex;
 
     KeReleaseSpinLock(&Queue->PoolLock, Irql);
 
     InterlockedIncrement(&Queue->SlotReturnEpoch);
+
+    /* 若数据槽来自其他工作线程（如客户端免 MDL 跨队列预拷），在锁外独立叶锁归还目标队列 */
+    if (!SameQueueSlot && FSP_RING_SLOT_KIND_NONE != DataSlotKind)
+        FspRingReturnDataSlot(Session, DataSlotOwnerQ, DataSlotKind, DataSlotId);
 }
 
 /* ==================== Pull 批量拉取与本地 SQ 构造 (v1.3) ==================== */
@@ -735,12 +983,13 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
 
     /* 1. 快照本工作线程可用资源下界（唯一消费方为本工作线程，其他线程只会归还不会减少） */
     KIRQL Irql;
-    UINT32 availInflight, availSmall, availLarge, availSq;
+    UINT32 availInflight, availSmall, availLarge, availAux, availSq;
 
     KeAcquireSpinLock(&Queue->PoolLock, &Irql);
     availInflight = Queue->FreeInflightTop;
     availSmall = Queue->FreeSmallTop;
     availLarge = Queue->FreeLargeTop;
+    availAux = Queue->FreeAuxTop;
     KeReleaseSpinLock(&Queue->PoolLock, Irql);
 
     KeAcquireSpinLock(&Queue->SqLock, &Irql);
@@ -789,6 +1038,7 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
         Filter.AllowSmall = (availSmall > 0);
         /* 仅在批首条允许拉取 LargeSlot，拉到大块立即结束本批以让其他核并行消费下一条 1 MiB */
         Filter.AllowLarge = (0 == i && availLarge > 0);
+        Filter.AllowAux = (availAux > 0);
         Filter.SawIneligible = FALSE;
 
         PIRP Irp = IoCsqRemoveNextIrp(&Session->PendingCsq, &Filter);
@@ -820,6 +1070,11 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
                 InterlockedIncrement64(&Queue->SlotExhausted);
             break;
         }
+        else if (FSP_RING_SLOT_KIND_AUX == slotKind)
+        {
+            if (availAux > 0)
+                availAux--;
+        }
     }
 
     if (0 == PulledCount)
@@ -847,12 +1102,11 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
         }
     }
 
-    /* 4. 在无锁 PASSIVE_LEVEL 逐条预留私有槽、拷贝写载荷并构造栈上 128 B SQE（<= 1 KiB 栈） */
+    /* 4. 在无锁 PASSIVE_LEVEL 逐条预留私有槽、拷贝写/目录载荷并构造栈上 128 B SQE（<= 1 KiB 栈） */
     FSP_RING_SQE LocalSqes[FSP_RING_MAX_PULL_BATCH];
     FSP_RING_INFLIGHT_ENTRY *PreparedEntries[FSP_RING_MAX_PULL_BATCH];
     PIRP PreparedIrps[FSP_RING_MAX_PULL_BATCH];
     UINT32 PreparedCount = 0;
-    ULONG ReadCnt = 0, WriteCnt = 0, QInfoCnt = 0;
     PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
 
     for (UINT32 k = 0; k < PulledCount; k++)
@@ -866,20 +1120,55 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
             Length = Request->Req.Read.Length;
         else if (FspFsctlTransactWriteKind == Kind)
             Length = Request->Req.Write.Length;
+        else if (FspFsctlTransactQueryDirectoryKind == Kind)
+            Length = Request->Req.QueryDirectory.Length;
 
         if (0 == Request || Irp->Cancel ||
             FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State) ||
             0 != ReadAcquire(&Session->Faulted))
         {
+            FspRingReleasePreCopySlotFromIrp(Session, Irp);
             InterlockedIncrement64(&Queue->RingCancelled);
             FspIopCompleteCanceledIrp(Irp);
             continue;
         }
 
         FSP_RING_INFLIGHT_ENTRY *Entry = 0;
-        if (!FspRingReserveEntryAndSlot(Session, Queue, Kind, Length, &Entry))
+        BOOLEAN UsedPreCopy = FALSE;
+        UINT32 PreSlotKind = 0, PreOwnerQ = 0, PreSlotId = 0;
+
+        if (FspFsctlTransactWriteKind == Kind &&
+            FspRingUnpackPreCopyTag(FspIopRequestContext(Request, FspIopRequestExtraContext),
+                &PreSlotKind, &PreOwnerQ, &PreSlotId))
         {
-            /* 槽位意外不足（如极端并发竞争）：安全重插回 PendingCsq，失败则取消终结 */
+            if (FspRingReserveEntryForPreCopied(Session, Queue, Kind, Length,
+                PreSlotKind, PreOwnerQ, PreSlotId, &Entry))
+            {
+                /* 槽所有权已安全移交至 Inflight Entry，清零 Request 上暂存标签 */
+                FspIopRequestContext(Request, FspIopRequestExtraContext) = 0;
+                UsedPreCopy = TRUE;
+            }
+            else
+            {
+                /* Inflight 不足：保留 PreCopy 标签重插回 PendingCsq，失败则释放槽并取消 */
+                InterlockedIncrement64(&Queue->SlotExhausted);
+                UINT32 WakeId = FSP_RING_QUEUE_ALL;
+                if (!NT_SUCCESS(IoCsqInsertIrpEx(&Session->PendingCsq, Irp, 0, &WakeId)))
+                {
+                    FspRingReleasePreCopySlotFromIrp(Session, Irp);
+                    InterlockedIncrement64(&Queue->RingCancelled);
+                    FspIopCompleteCanceledIrp(Irp);
+                }
+                else if (FSP_RING_QUEUE_ALL != WakeId)
+                {
+                    InterlockedIncrement64(&Session->Queues[WakeId].UserWakeupsSignaled);
+                    KeSetEvent(&Session->Queues[WakeId].WakeEvent, IO_NO_INCREMENT, FALSE);
+                }
+                continue;
+            }
+        }
+        else if (!FspRingReserveEntryAndSlot(Session, Queue, Kind, Length, &Entry))
+        {
             InterlockedIncrement64(&Queue->SlotExhausted);
             UINT32 WakeId = FSP_RING_QUEUE_ALL;
             if (!NT_SUCCESS(IoCsqInsertIrpEx(&Session->PendingCsq, Irp, 0, &WakeId)))
@@ -895,7 +1184,7 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
             continue;
         }
 
-        if (FspFsctlTransactWriteKind == Kind && 0 < Length)
+        if (FspFsctlTransactWriteKind == Kind && 0 < Length && !UsedPreCopy)
         {
             if (Irp->Cancel)
             {
@@ -904,8 +1193,8 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
                 FspIopCompleteCanceledIrp(Irp);
                 continue;
             }
-            PVOID SystemAddress = MmGetSystemAddressForMdlSafe(
-                Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
+            PVOID SystemAddress = (0 != Irp->MdlAddress) ?
+                MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute) : 0;
             if (0 == SystemAddress)
             {
                 FspRingReleaseEntryAndSlot(Session, Queue, Entry);
@@ -919,12 +1208,20 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
             RtlCopyMemory((PUINT8)Session->KernelViewBase + Entry->DataOffset, SystemAddress, Length);
         }
 
+        PIO_STACK_LOCATION IrpSp = IoGetCurrentIrpStackLocation(Irp);
         FSP_RING_SQE *LocalSqe = &LocalSqes[PreparedCount];
         RtlZeroMemory(LocalSqe, sizeof(*LocalSqe));
         LocalSqe->RequestId = Entry->RequestId;
         LocalSqe->Kind = Kind;
+        LocalSqe->CallerPid = IoGetRequestorProcessId(Irp);
+        LocalSqe->IoPriorityHint = (UINT8)IoGetIoPriorityHint(Irp);
         if (BooleanFlagOn(Irp->Flags, IRP_PAGING_IO))
             LocalSqe->Flags |= FSP_RING_SQE_FLAG_PAGING_IO;
+        if (0 == FspIrpTopFlags(Irp))
+            LocalSqe->Flags |= FSP_RING_SQE_FLAG_TOP_LEVEL;
+        if (BooleanFlagOn(IrpSp->Flags, SL_WRITE_THROUGH) ||
+            (0 != IrpSp->FileObject && BooleanFlagOn(IrpSp->FileObject->Flags, FO_WRITE_THROUGH)))
+            LocalSqe->Flags |= FSP_RING_SQE_FLAG_WRITE_THROUGH;
 
         if (FspFsctlTransactReadKind == Kind)
         {
@@ -936,7 +1233,6 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
             LocalSqe->Op.Read.DataSlotId = Entry->DataSlotId;
             LocalSqe->Op.Read.DataSlotKind = Entry->DataSlotKind;
             LocalSqe->Op.Read.DataOffset = Entry->DataOffset;
-            ReadCnt++;
         }
         else if (FspFsctlTransactWriteKind == Kind)
         {
@@ -955,13 +1251,83 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
                 LocalSqe->Flags |= FSP_RING_SQE_FLAG_CONSTRAINED;
             if (0 != ((UINT_PTR)FspIopRequestContext(Request, 0) & FSP_WRITE_CONTEXT_SHARED_FLAG))
                 LocalSqe->Flags |= FSP_RING_SQE_FLAG_CONCURRENT_WRITE;
-            WriteCnt++;
         }
-        else
+        else if (FspFsctlTransactQueryInformationKind == Kind)
         {
             LocalSqe->UserContext = Request->Req.QueryInformation.UserContext;
             LocalSqe->UserContext2 = Request->Req.QueryInformation.UserContext2;
-            QInfoCnt++;
+        }
+        else if (FspFsctlTransactFlushBuffersKind == Kind)
+        {
+            LocalSqe->UserContext = Request->Req.FlushBuffers.UserContext;
+            LocalSqe->UserContext2 = Request->Req.FlushBuffers.UserContext2;
+        }
+        else if (FspFsctlTransactSetInformationKind == Kind)
+        {
+            LocalSqe->UserContext = Request->Req.SetInformation.UserContext;
+            LocalSqe->UserContext2 = Request->Req.SetInformation.UserContext2;
+            LocalSqe->Op.SetInformation.FileInformationClass =
+                Request->Req.SetInformation.FileInformationClass;
+            if (FileBasicInformation == Request->Req.SetInformation.FileInformationClass)
+            {
+                LocalSqe->Op.SetInformation.FileAttributes =
+                    Request->Req.SetInformation.Info.Basic.FileAttributes;
+                LocalSqe->Op.SetInformation.CreationTime =
+                    Request->Req.SetInformation.Info.Basic.CreationTime;
+                LocalSqe->Op.SetInformation.LastAccessTime =
+                    Request->Req.SetInformation.Info.Basic.LastAccessTime;
+                LocalSqe->Op.SetInformation.LastWriteTime =
+                    Request->Req.SetInformation.Info.Basic.LastWriteTime;
+                LocalSqe->Op.SetInformation.ChangeTime =
+                    Request->Req.SetInformation.Info.Basic.ChangeTime;
+            }
+            else if (FileAllocationInformation == Request->Req.SetInformation.FileInformationClass)
+            {
+                LocalSqe->Op.SetInformation.SizeOrAllocation =
+                    Request->Req.SetInformation.Info.Allocation.AllocationSize;
+            }
+            else if (FileEndOfFileInformation == Request->Req.SetInformation.FileInformationClass)
+            {
+                LocalSqe->Op.SetInformation.SizeOrAllocation =
+                    Request->Req.SetInformation.Info.EndOfFile.FileSize;
+            }
+        }
+        else if (FspFsctlTransactQueryDirectoryKind == Kind)
+        {
+            PUINT8 AuxBase = (PUINT8)Session->KernelViewBase + Entry->DataOffset;
+            UINT32 PatSize = Request->Req.QueryDirectory.Pattern.Size;
+            UINT32 MrkSize = Request->Req.QueryDirectory.Marker.Size;
+
+            LocalSqe->UserContext = Request->Req.QueryDirectory.UserContext;
+            LocalSqe->UserContext2 = Request->Req.QueryDirectory.UserContext2;
+            LocalSqe->Op.QueryDirectory.AuxOffset = Entry->DataOffset;
+            LocalSqe->Op.QueryDirectory.AuxLength = FSP_RING_AUX_SLOT_SIZE;
+            LocalSqe->Op.QueryDirectory.OutputOffset = FSP_RING_AUX_OUTPUT_OFFSET;
+            LocalSqe->Op.QueryDirectory.OutputLength = Length;
+            LocalSqe->Op.QueryDirectory.PatternOffset = FSP_RING_AUX_PATTERN_OFFSET;
+            LocalSqe->Op.QueryDirectory.PatternLength = PatSize;
+            LocalSqe->Op.QueryDirectory.MarkerOffset = FSP_RING_AUX_MARKER_OFFSET;
+            LocalSqe->Op.QueryDirectory.MarkerLength = MrkSize;
+            LocalSqe->Op.QueryDirectory.DataSlotId = Entry->DataSlotId;
+            if (Request->Req.QueryDirectory.CaseSensitive)
+                LocalSqe->Op.QueryDirectory.QueryFlags |= FSP_RING_QDIR_FLAG_CASE_SENSITIVE;
+            if (Request->Req.QueryDirectory.PatternIsFileName)
+                LocalSqe->Op.QueryDirectory.QueryFlags |= FSP_RING_QDIR_FLAG_PATTERN_FILENAME;
+
+            if (0 < PatSize)
+            {
+                RtlCopyMemory(AuxBase + FSP_RING_AUX_PATTERN_OFFSET,
+                    Request->Buffer + Request->Req.QueryDirectory.Pattern.Offset, PatSize);
+                if (PatSize >= sizeof(WCHAR))
+                    *(PWSTR)(AuxBase + FSP_RING_AUX_PATTERN_OFFSET + PatSize - sizeof(WCHAR)) = L'\0';
+            }
+            if (0 < MrkSize)
+            {
+                RtlCopyMemory(AuxBase + FSP_RING_AUX_MARKER_OFFSET,
+                    Request->Buffer + Request->Req.QueryDirectory.Marker.Offset, MrkSize);
+                if (MrkSize >= sizeof(WCHAR))
+                    *(PWSTR)(AuxBase + FSP_RING_AUX_MARKER_OFFSET + MrkSize - sizeof(WCHAR)) = L'\0';
+            }
         }
 
         PreparedEntries[PreparedCount] = Entry;
@@ -1013,12 +1379,12 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
         return 0;
     }
 
-    /* RING2D-03：提交前在 SqLock 下逐条复检 Irp->Cancel，已取消条目绝不发布到共享 SQ，锁外统一回滚终结 */
     UINT32 CommittedCount = 0;
     UINT32 CanceledCount = 0;
     FSP_RING_INFLIGHT_ENTRY *CanceledEntries[FSP_RING_MAX_PULL_BATCH];
     PIRP CanceledIrps[FSP_RING_MAX_PULL_BATCH];
     ULONG CommittedRead = 0, CommittedWrite = 0, CommittedQInfo = 0;
+    ULONG CommittedFlush = 0, CommittedSetInfo = 0, CommittedQDir = 0;
 
     for (UINT32 k = 0; k < PreparedCount; k++)
     {
@@ -1035,16 +1401,22 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
 
         Entry->Irp = Irp;
         InterlockedIncrement(&Queue->ActiveInflight);
+        LONG curTotal = InterlockedIncrement(&Session->TotalActiveInflight);
+        FspRingTrackInflightPeak(Session, curTotal);
         InterlockedExchange(&Entry->StateAndGen,
             FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, Entry->Generation));
         RtlCopyMemory(&Queue->SqEntries[sqIdx], &LocalSqes[k], sizeof(FSP_RING_SQE));
         CommittedCount++;
-        if (FspFsctlTransactReadKind == LocalSqes[k].Kind)
-            CommittedRead++;
-        else if (FspFsctlTransactWriteKind == LocalSqes[k].Kind)
-            CommittedWrite++;
-        else
-            CommittedQInfo++;
+        switch (LocalSqes[k].Kind)
+        {
+        case FspFsctlTransactReadKind: CommittedRead++; break;
+        case FspFsctlTransactWriteKind: CommittedWrite++; break;
+        case FspFsctlTransactQueryInformationKind: CommittedQInfo++; break;
+        case FspFsctlTransactFlushBuffersKind: CommittedFlush++; break;
+        case FspFsctlTransactSetInformationKind: CommittedSetInfo++; break;
+        case FspFsctlTransactQueryDirectoryKind: CommittedQDir++; break;
+        default: break;
+        }
     }
 
     if (0 < CommittedCount)
@@ -1072,15 +1444,42 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
             InterlockedAdd64(&Queue->WriteRequestsRouted, (LONG64)CommittedWrite);
         if (0 < CommittedQInfo)
             InterlockedAdd64(&Queue->QueryInfoRequestsRouted, (LONG64)CommittedQInfo);
+        if (0 < CommittedFlush)
+            InterlockedAdd64(&Queue->FlushRequestsRouted, (LONG64)CommittedFlush);
+        if (0 < CommittedSetInfo)
+            InterlockedAdd64(&Queue->SetInfoRequestsRouted, (LONG64)CommittedSetInfo);
+        if (0 < CommittedQDir)
+            InterlockedAdd64(&Queue->QueryDirRequestsRouted, (LONG64)CommittedQDir);
     }
 
-    UNREFERENCED_PARAMETER(ReadCnt);
-    UNREFERENCED_PARAMETER(WriteCnt);
-    UNREFERENCED_PARAMETER(QInfoCnt);
     return CommittedCount;
 }
 
-/* ==================== 热路径切入点（由 driver.h & wq.c 调用） ==================== */
+/* 客户端线程安全兜底：凡退回经典 IOQ 或需进入无预拷 PendingCsq 的延迟锁页写 IRP，
+ * 必须在当前客户端线程 PASSIVE_LEVEL 立即执行 FspLockUserBuffer；失败则当场终结 IRP 返回 TRUE。 */
+static BOOLEAN FspRingEnsureWriteMdlLockedOrComplete(
+    PIRP Irp,
+    FSP_FSCTL_TRANSACT_REQ *Request,
+    NTSTATUS *PResult)
+{
+    if (0 == Request ||
+        FspFsctlTransactWriteKind != Request->Kind ||
+        0 != Irp->MdlAddress ||
+        0 == Request->Req.Write.Length)
+        return FALSE;
+
+    NTSTATUS LockStatus = FspLockUserBuffer(Irp, Request->Req.Write.Length, IoReadAccess);
+    if (!NT_SUCCESS(LockStatus))
+    {
+        FspIopCompleteIrp(Irp, LockStatus);
+        if (0 != PResult)
+            *PResult = LockStatus;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* ==================== 热路径切入点（由 driver.h & dirctl.c 调用） ==================== */
 
 BOOLEAN FspRingTryPostIrp(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
@@ -1090,18 +1489,19 @@ BOOLEAN FspRingTryPostIrp(
 {
     UNREFERENCED_PARAMETER(BestEffort);
 
+    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
     FSP_RING_SESSION *Session = FspRingAcquirePublishRef(FsvolDeviceExtension);
     if (0 == Session)
-        return FALSE;
+        return FspRingEnsureWriteMdlLockedOrComplete(Irp, Request, PResult);
 
     if (FSP_RING_STATE_ACTIVE != ReadAcquire(&Session->State))
     {
         FspRingReleasePublishRef(FsvolDeviceExtension);
-        return FALSE;
+        return FspRingEnsureWriteMdlLockedOrComplete(Irp, Request, PResult);
     }
 
-    FSP_FSCTL_TRANSACT_REQ *Request = FspIrpRequest(Irp);
     BOOLEAN Eligible = FALSE;
+    BOOLEAN NeedZeroMdlPreCopy = FALSE;
     UINT32 SlotKind = FSP_RING_SLOT_KIND_NONE;
     if (0 != Request)
     {
@@ -1118,18 +1518,51 @@ BOOLEAN FspRingTryPostIrp(
             }
             break;
         case FspFsctlTransactWriteKind:
-            if (Request->Req.Write.Length <= FSP_RING_MAX_PAYLOAD_SIZE &&
-                (0 == Request->Req.Write.Length || 0 != Irp->MdlAddress))
+            if (Request->Req.Write.Length <= FSP_RING_MAX_PAYLOAD_SIZE)
             {
-                Eligible = TRUE;
-                if (0 < Request->Req.Write.Length)
+                if (0 == Request->Req.Write.Length)
+                {
+                    Eligible = TRUE;
+                    SlotKind = FSP_RING_SLOT_KIND_NONE;
+                }
+                else if (0 != Irp->MdlAddress)
+                {
+                    Eligible = TRUE;
                     SlotKind = (Request->Req.Write.Length <= FSP_RING_SMALL_SLOT_SIZE) ?
                         FSP_RING_SLOT_KIND_SMALL : FSP_RING_SLOT_KIND_LARGE;
+                }
+                else if (UserMode == Irp->RequestorMode && PASSIVE_LEVEL == KeGetCurrentIrql())
+                {
+                    Eligible = TRUE;
+                    NeedZeroMdlPreCopy = TRUE;
+                    SlotKind = (Request->Req.Write.Length <= FSP_RING_SMALL_SLOT_SIZE) ?
+                        FSP_RING_SLOT_KIND_SMALL : FSP_RING_SLOT_KIND_LARGE;
+                }
             }
             break;
         case FspFsctlTransactQueryInformationKind:
+        case FspFsctlTransactFlushBuffersKind:
             Eligible = TRUE;
             SlotKind = FSP_RING_SLOT_KIND_NONE;
+            break;
+        case FspFsctlTransactSetInformationKind:
+            if (FileBasicInformation == Request->Req.SetInformation.FileInformationClass ||
+                FileAllocationInformation == Request->Req.SetInformation.FileInformationClass ||
+                FileEndOfFileInformation == Request->Req.SetInformation.FileInformationClass)
+            {
+                Eligible = TRUE;
+                SlotKind = FSP_RING_SLOT_KIND_NONE;
+            }
+            break;
+        case FspFsctlTransactQueryDirectoryKind:
+            if (0 != Irp->MdlAddress &&
+                Request->Req.QueryDirectory.Length <= FSP_RING_AUX_OUTPUT_CAPACITY &&
+                Request->Req.QueryDirectory.Pattern.Size <= FSP_RING_AUX_PATTERN_CAPACITY &&
+                Request->Req.QueryDirectory.Marker.Size <= FSP_RING_AUX_MARKER_CAPACITY)
+            {
+                Eligible = TRUE;
+                SlotKind = FSP_RING_SLOT_KIND_AUX;
+            }
             break;
         default:
             break;
@@ -1140,14 +1573,65 @@ BOOLEAN FspRingTryPostIrp(
     {
         InterlockedIncrement64(&Session->FallbackCount);
         FspRingReleasePublishRef(FsvolDeviceExtension);
-        return FALSE;
+        return FspRingEnsureWriteMdlLockedOrComplete(Irp, Request, PResult);
     }
 
-    /* RING2D-01：在 PASSIVE_LEVEL 将槽位类别写入非分页 IRP::DriverContext[0]，杜绝 DISPATCH_LEVEL 访问分页 Request */
+    /* 免 MDL 写路径客户端线程直拷：持 PublishRundown + PASSIVE_LEVEL + 客户进程上下文，安全 ProbeForRead 直拷入预映射槽 */
+    if (NeedZeroMdlPreCopy)
+    {
+        UINT32 WriteLen = Request->Req.Write.Length;
+        UINT32 OwnerQ = 0, SlotId = 0;
+        UINT64 DataOffset = 0;
+
+        if (FspRingTryReserveDataSlotAnyQueue(Session, SlotKind, &OwnerQ, &SlotId, &DataOffset))
+        {
+            NTSTATUS CopyStatus = STATUS_SUCCESS;
+            try
+            {
+                ProbeForRead(Irp->UserBuffer, WriteLen, 1);
+                RtlCopyMemory((PUINT8)Session->KernelViewBase + DataOffset, Irp->UserBuffer, WriteLen);
+            }
+            except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                CopyStatus = GetExceptionCode();
+                CopyStatus = FsRtlIsNtstatusExpected(CopyStatus) ? STATUS_INVALID_USER_BUFFER : CopyStatus;
+            }
+
+            if (!NT_SUCCESS(CopyStatus))
+            {
+                FspRingReturnDataSlot(Session, OwnerQ, SlotKind, SlotId);
+                FspRingReleasePublishRef(FsvolDeviceExtension);
+                FspIopCompleteIrp(Irp, CopyStatus);
+                if (0 != PResult)
+                    *PResult = CopyStatus;
+                return TRUE;
+            }
+
+            FspIopRequestContext(Request, FspIopRequestExtraContext) =
+                FspRingPackPreCopyTag(SlotKind, OwnerQ, SlotId);
+            SlotKind = FSP_RING_SLOT_KIND_PRECOPIED;
+            InterlockedIncrement64(&Session->ZeroMdlWriteHits);
+            InterlockedIncrement64(&FsvolDeviceExtension->DiagZeroMdlWriteHits);
+        }
+        else
+        {
+            /* 槽位瞬时饱和：在当前客户端线程安全锁页后继续入 PendingCsq，绝不携带裸 UserBuffer 跨线程 */
+            InterlockedIncrement64(&Session->ZeroMdlWriteFallbacks);
+            InterlockedIncrement64(&FsvolDeviceExtension->DiagZeroMdlWriteFallbacks);
+            NTSTATUS LockStatus = FspLockUserBuffer(Irp, WriteLen, IoReadAccess);
+            if (!NT_SUCCESS(LockStatus))
+            {
+                FspRingReleasePublishRef(FsvolDeviceExtension);
+                FspIopCompleteIrp(Irp, LockStatus);
+                if (0 != PResult)
+                    *PResult = LockStatus;
+                return TRUE;
+            }
+        }
+    }
+
     FspIrpTimestamp(Irp) = SlotKind;
 
-    /* v1.3 极薄发布路径：仅入共享 PendingCsq，锁内按 LIFO 决定是否唤醒 1 名空闲工作线程；
-     * 饱和态当所有工作线程均已活跃 (IdleTop==0) 时，客户端零 KeSetEvent、零槽位预留、零跨核猜测。 */
     UINT32 WakeWorkerId = FSP_RING_QUEUE_ALL;
     NTSTATUS Status = IoCsqInsertIrpEx(&Session->PendingCsq, Irp, 0, &WakeWorkerId);
     if (NT_SUCCESS(Status))
@@ -1163,8 +1647,10 @@ BOOLEAN FspRingTryPostIrp(
         return TRUE;
     }
 
+    /* 入队失败（如会话正停止）：归还预拷槽并在退回经典 IOQ 前于客户端线程完成锁页 */
+    FspRingReleasePreCopySlotFromIrp(Session, Irp);
     FspRingReleasePublishRef(FsvolDeviceExtension);
-    return FALSE;
+    return FspRingEnsureWriteMdlLockedOrComplete(Irp, Request, PResult);
 }
 
 /* ==================== CQ 同步内联完成分发 (RING-01 / RING-02) ==================== */
@@ -1356,10 +1842,142 @@ static VOID FspRingCompleteQueryInfoIrp(
     FspIopDispatchComplete(Irp, LocalRsp);
 }
 
-/* 短自旋锁批量弹出 CQ 快照至内核栈，释锁后在 PASSIVE_LEVEL 完成全部 IRP（零持锁 IoCompleteRequest） */
+static VOID FspRingCompleteFlushIrp(
+    FSP_RING_QUEUE *Queue,
+    PIRP Irp,
+    FSP_RING_INFLIGHT_ENTRY *Entry,
+    const FSP_RING_CQE *LocalCqe)
+{
+    UINT8 LocalRspBytes[sizeof(FSP_FSCTL_TRANSACT_RSP)];
+    FSP_FSCTL_TRANSACT_RSP *LocalRsp = (FSP_FSCTL_TRANSACT_RSP *)LocalRspBytes;
+    NTSTATUS Status = (NTSTATUS)LocalCqe->IoStatus.Status;
+
+    if (STATUS_PENDING == Status ||
+        FlagOn(Status, FSP_STATUS_PRIVATE_BIT | FSP_STATUS_IGNORE_BIT))
+        Status = STATUS_INTERNAL_ERROR;
+
+    if (NT_SUCCESS(Status) &&
+        (0 != LocalCqe->BytesTransferred || 0 != LocalCqe->IoStatus.Information))
+    {
+        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+        Status = STATUS_INTERNAL_ERROR;
+    }
+
+    RtlZeroMemory(LocalRspBytes, sizeof(LocalRspBytes));
+    LocalRsp->Version = 0;
+    LocalRsp->Size = (UINT16)sizeof(FSP_FSCTL_TRANSACT_RSP);
+    LocalRsp->Kind = Entry->ExpectedKind;
+    LocalRsp->Hint = (UINT64)(UINT_PTR)Irp;
+    LocalRsp->IoStatus.Status = (UINT32)Status;
+    LocalRsp->IoStatus.Information = 0;
+
+    if (NT_SUCCESS(Status) && 0 != (LocalCqe->Flags & FSP_RING_CQE_FLAG_HAS_FILE_INFO))
+    {
+        RtlCopyMemory(&LocalRsp->Rsp.FlushBuffers.FileInfo,
+            &LocalCqe->Op.FlushBuffers.FileInfo, sizeof(FSP_FSCTL_FILE_INFO));
+    }
+
+    FspIopDispatchComplete(Irp, LocalRsp);
+}
+
+static VOID FspRingCompleteSetInfoIrp(
+    FSP_RING_QUEUE *Queue,
+    PIRP Irp,
+    FSP_RING_INFLIGHT_ENTRY *Entry,
+    const FSP_RING_CQE *LocalCqe)
+{
+    UINT8 LocalRspBytes[sizeof(FSP_FSCTL_TRANSACT_RSP)];
+    FSP_FSCTL_TRANSACT_RSP *LocalRsp = (FSP_FSCTL_TRANSACT_RSP *)LocalRspBytes;
+    NTSTATUS Status = (NTSTATUS)LocalCqe->IoStatus.Status;
+
+    if (STATUS_PENDING == Status ||
+        FlagOn(Status, FSP_STATUS_PRIVATE_BIT | FSP_STATUS_IGNORE_BIT))
+        Status = STATUS_INTERNAL_ERROR;
+
+    if (NT_SUCCESS(Status))
+    {
+        if (0 == (LocalCqe->Flags & FSP_RING_CQE_FLAG_HAS_FILE_INFO) ||
+            0 != LocalCqe->BytesTransferred ||
+            0 != LocalCqe->IoStatus.Information)
+        {
+            InterlockedIncrement64(&Queue->InvalidCqeDropped);
+            Status = STATUS_INTERNAL_ERROR;
+        }
+    }
+
+    RtlZeroMemory(LocalRspBytes, sizeof(LocalRspBytes));
+    LocalRsp->Version = 0;
+    LocalRsp->Size = (UINT16)sizeof(FSP_FSCTL_TRANSACT_RSP);
+    LocalRsp->Kind = Entry->ExpectedKind;
+    LocalRsp->Hint = (UINT64)(UINT_PTR)Irp;
+    LocalRsp->IoStatus.Status = (UINT32)Status;
+    LocalRsp->IoStatus.Information = 0;
+
+    if (NT_SUCCESS(Status))
+    {
+        RtlCopyMemory(&LocalRsp->Rsp.SetInformation.FileInfo,
+            &LocalCqe->Op.SetInformation.FileInfo, sizeof(FSP_FSCTL_FILE_INFO));
+    }
+
+    FspIopDispatchComplete(Irp, LocalRsp);
+}
+
+/* QueryDirectory 零双读完成：先将 AuxArena 输出单次快照至内核私有 PagedPool 缓冲再解析 */
+static VOID FspRingCompleteQueryDirIrp(
+    FSP_RING_SESSION *Session,
+    FSP_RING_QUEUE *Queue,
+    PIRP Irp,
+    FSP_RING_INFLIGHT_ENTRY *Entry,
+    const FSP_RING_CQE *LocalCqe)
+{
+    NTSTATUS Status = (NTSTATUS)LocalCqe->IoStatus.Status;
+
+    if (STATUS_PENDING == Status ||
+        FlagOn(Status, FSP_STATUS_PRIVATE_BIT | FSP_STATUS_IGNORE_BIT))
+        Status = STATUS_INTERNAL_ERROR;
+
+    if (!NT_SUCCESS(Status))
+    {
+        FspFsvolQueryDirectoryCompleteRing(Irp, Status, 0, 0);
+        return;
+    }
+
+    UINT32 Bytes = LocalCqe->BytesTransferred;
+    if (Bytes > Entry->ExpectedLength ||
+        Bytes > FSP_RING_AUX_OUTPUT_CAPACITY ||
+        Bytes != LocalCqe->IoStatus.Information)
+    {
+        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+        FspFsvolQueryDirectoryCompleteRing(Irp, STATUS_INTERNAL_ERROR, 0, 0);
+        return;
+    }
+
+    if (0 == Bytes)
+    {
+        FspFsvolQueryDirectoryCompleteRing(Irp, STATUS_SUCCESS, 0, 0);
+        return;
+    }
+
+    PVOID Snapshot = FspAlloc(Bytes);
+    if (0 == Snapshot)
+    {
+        FspFsvolQueryDirectoryCompleteRing(Irp, STATUS_INSUFFICIENT_RESOURCES, 0, 0);
+        return;
+    }
+
+    RtlCopyMemory(Snapshot,
+        (PUINT8)Session->KernelViewBase + Entry->DataOffset + FSP_RING_AUX_OUTPUT_OFFSET,
+        Bytes);
+
+    FspFsvolQueryDirectoryCompleteRing(Irp, STATUS_SUCCESS, Snapshot, Bytes);
+    FspFree(Snapshot);
+}
+
+/* 短自旋锁批量弹出 CQ 快照至内核栈，释锁后在 PASSIVE_LEVEL 完成全部 IRP（支持跨队列真异步乱序完成） */
 static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue)
 {
     ULONG TotalProcessed = 0;
+    UINT32 PreferredWakeQueue = FSP_RING_QUEUE_ALL;
     PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
     BOOLEAN EnteredFs = FALSE;
 
@@ -1435,8 +2053,9 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
             UINT32 cqeGen = FspRingRequestIdGeneration(LocalCqe->RequestId);
             UINT32 slotIdx = FspRingRequestIdSlot(LocalCqe->RequestId);
 
+            /* v2 真异步乱序完成：允许跨队列提交至任意活跃 CQ，但仍严格校验 Epoch / QueueId 范围 / Gen / Slot */
             if (cqeEpoch != Session->Epoch ||
-                cqeQueue != Queue->QueueId ||
+                cqeQueue >= Session->QueueCount ||
                 0 == cqeGen ||
                 slotIdx >= Session->MaxInflight)
             {
@@ -1444,7 +2063,8 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                 continue;
             }
 
-            FSP_RING_INFLIGHT_ENTRY *Entry = &Queue->Inflight[slotIdx];
+            FSP_RING_QUEUE *OwnerQueue = &Session->Queues[cqeQueue];
+            FSP_RING_INFLIGHT_ENTRY *Entry = &OwnerQueue->Inflight[slotIdx];
             LONG expectedSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, cqeGen);
             LONG completingSg = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_COMPLETING, cqeGen);
 
@@ -1457,7 +2077,6 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
 
                 if (prevSg == cancelingSg || prevSg == canceledWaitSg)
                 {
-                    /* RING2D-11：取消后归槽路径同样拒绝错 Kind 或 STATUS_PENDING 违规 CQE */
                     if (LocalCqe->Kind != Entry->ExpectedKind ||
                         STATUS_PENDING == (NTSTATUS)LocalCqe->IoStatus.Status)
                     {
@@ -1466,13 +2085,13 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                     }
                     if (prevSg == cancelingSg)
                     {
-                        /* RING2D-04：单字带代际 CAS 推进至 CANCELING_CQE_SEEN，彻底消除 CqeReturnedGen ABA */
                         if (InterlockedCompareExchange(&Entry->StateAndGen, cancelingCqeSeenSg, cancelingSg) == cancelingSg)
                             continue;
                     }
                     if (InterlockedCompareExchange(&Entry->StateAndGen, completingSg, canceledWaitSg) == canceledWaitSg)
                     {
-                        FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+                        FspRingReleaseEntryAndSlot(Session, OwnerQueue, Entry);
+                        PreferredWakeQueue = OwnerQueue->QueueId;
                         TotalProcessed++;
                     }
                     continue;
@@ -1483,10 +2102,13 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
             }
 
             TotalProcessed++;
+            if (cqeQueue != Queue->QueueId)
+                InterlockedIncrement64(&Queue->CrossQueueCqeCompletions);
 
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
-            InterlockedDecrement(&Queue->ActiveInflight);
+            InterlockedDecrement(&OwnerQueue->ActiveInflight);
+            InterlockedDecrement(&Session->TotalActiveInflight);
 
             if (0 != Irp)
             {
@@ -1497,25 +2119,46 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                     Irp->IoStatus.Information = 0;
                     FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
                 }
-                else if (FspFsctlTransactReadKind == Entry->ExpectedKind)
-                {
-                    FspRingCompleteReadIrp(Session, Queue, Irp, Entry, LocalCqe);
-                    InterlockedIncrement64(&Queue->RingCompletions);
-                }
-                else if (FspFsctlTransactWriteKind == Entry->ExpectedKind)
-                {
-                    FspRingCompleteWriteIrp(Queue, Irp, Entry, LocalCqe);
-                    InterlockedIncrement64(&Queue->RingCompletions);
-                }
                 else
                 {
-                    FspRingCompleteQueryInfoIrp(Queue, Irp, Entry, LocalCqe);
-                    InterlockedIncrement64(&Queue->RingCompletions);
+                    switch (Entry->ExpectedKind)
+                    {
+                    case FspFsctlTransactReadKind:
+                        FspRingCompleteReadIrp(Session, Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    case FspFsctlTransactWriteKind:
+                        FspRingCompleteWriteIrp(Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    case FspFsctlTransactQueryInformationKind:
+                        FspRingCompleteQueryInfoIrp(Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    case FspFsctlTransactFlushBuffersKind:
+                        FspRingCompleteFlushIrp(Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    case FspFsctlTransactSetInformationKind:
+                        FspRingCompleteSetInfoIrp(Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    case FspFsctlTransactQueryDirectoryKind:
+                        FspRingCompleteQueryDirIrp(Session, Queue, Irp, Entry, LocalCqe);
+                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
+                        break;
+                    default:
+                        InterlockedIncrement64(&Queue->InvalidCqeDropped);
+                        Irp->IoStatus.Information = 0;
+                        FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
+                        break;
+                    }
                 }
                 IoSetTopLevelIrp(SavedTopLevelIrp);
             }
 
-            FspRingReleaseEntryAndSlot(Session, Queue, Entry);
+            FspRingReleaseEntryAndSlot(Session, OwnerQueue, Entry);
+            PreferredWakeQueue = OwnerQueue->QueueId;
         }
 
         if (!MoreAvailable || 0 != ReadAcquire(&Session->Faulted))
@@ -1525,7 +2168,7 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
     if (EnteredFs)
         FsRtlExitFileSystem();
 
-    /* RING2D-09：若刚归还槽位且共享待办非空同时有空闲同伴，唤醒 1 名同伴消除归槽漏唤醒窗口 */
+    /* 归槽后若 PendingCsq 非空且有空闲同伴，优先唤醒刚收到归还槽位的 OwnerQueue，消除跨队列异步饥饿 */
     if (0 < TotalProcessed &&
         FSP_RING_STATE_ACTIVE == ReadAcquire(&Session->State) &&
         ReadAcquire(&Session->PendingCount) > 0 &&
@@ -1537,10 +2180,20 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
         if (Session->PendingCount > 0 && Session->IdleTop > 0 &&
             FSP_RING_STATE_ACTIVE == ReadAcquire(&Session->State))
         {
-            LONG idx = InterlockedDecrement(&Session->IdleTop);
-            WakePeer = Session->IdleStack[idx];
-            Session->WorkerIsIdle[WakePeer] = FALSE;
-            InterlockedIncrement(&Session->ActiveWorkers);
+            if (FSP_RING_QUEUE_ALL != PreferredWakeQueue &&
+                PreferredWakeQueue < Session->QueueCount &&
+                Session->WorkerIsIdle[PreferredWakeQueue])
+            {
+                FspRingRemoveWorkerFromIdleLocked(Session, PreferredWakeQueue);
+                WakePeer = PreferredWakeQueue;
+            }
+            else
+            {
+                LONG idx = InterlockedDecrement(&Session->IdleTop);
+                WakePeer = Session->IdleStack[idx];
+                Session->WorkerIsIdle[WakePeer] = FALSE;
+                InterlockedIncrement(&Session->ActiveWorkers);
+            }
         }
         KeReleaseSpinLock(&Session->PendingLock, Irql);
         if (FSP_RING_QUEUE_ALL != WakePeer)
@@ -1615,6 +2268,7 @@ static VOID FspRingCancelQueueIrps(
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
             InterlockedDecrement(&Queue->ActiveInflight);
+            InterlockedDecrement(&Session->TotalActiveInflight);
 
             if (0 != Irp)
             {
@@ -1935,7 +2589,13 @@ static NTSTATUS FspRingIoctlQueryCaps(PIRP Irp, PIO_STACK_LOCATION IrpSp)
         FSP_RING_CAP_FASTIO_INLINE |
         FSP_RING_CAP_PULL_SHARED_SQ |
         FSP_RING_CAP_LIFO_WAKEUP |
-        FSP_RING_CAP_CONCURRENT_NONCACHED_WRITE;
+        FSP_RING_CAP_CONCURRENT_NONCACHED_WRITE |
+        FSP_RING_CAP_ASYNC_OOO_COMPLETE |
+        FSP_RING_CAP_FLUSH_SETINFO_QDIR |
+        FSP_RING_CAP_SEMANTIC_HINTS |
+        FSP_RING_CAP_ZERO_MDL_WRITE |
+        FSP_RING_CAP_PER_FILE_POLICY |
+        FSP_RING_CAP_VOL_CONTROL_EXT;
     Caps->MaxQueues = FSP_RING_MAX_QUEUES;
     Caps->DefaultQueues = FSP_RING_DEFAULT_QUEUES;
     Caps->MinQueueDepth = FSP_RING_MIN_QUEUE_DEPTH;
@@ -1948,6 +2608,10 @@ static NTSTATUS FspRingIoctlQueryCaps(PIRP Irp, PIO_STACK_LOCATION IrpSp)
     Caps->MaxLargeSlots = FSP_RING_MAX_LARGE_SLOTS;
     Caps->DefaultLargeSlots = FSP_RING_DEFAULT_LARGE_SLOTS;
     Caps->MaxPayloadSize = FSP_RING_MAX_PAYLOAD_SIZE;
+    Caps->AuxSlotSize = FSP_RING_AUX_SLOT_SIZE;
+    Caps->MaxAuxSlots = FSP_RING_MAX_AUX_SLOTS;
+    Caps->DefaultAuxSlots = FSP_RING_DEFAULT_AUX_SLOTS;
+    Caps->Reserved0 = 0;
 
     Irp->IoStatus.Information = sizeof(*Caps);
     return STATUS_SUCCESS;
@@ -1977,7 +2641,7 @@ static NTSTATUS FspRingIoctlAttach(
 
     if (FSP_RING_PROTOCOL_VERSION != In.Version)
         return STATUS_REVISION_MISMATCH;
-    if (0 != In.Flags)
+    if (0 != In.Flags || 0 != In.Reserved0)
         return STATUS_INVALID_PARAMETER;
 
     UINT32 QueueCount = (0 == In.QueueCount) ? FSP_RING_DEFAULT_QUEUES : In.QueueCount;
@@ -1989,6 +2653,7 @@ static NTSTATUS FspRingIoctlAttach(
     UINT32 SmallSlots = (0 == In.SmallSlotCount) ? FSP_RING_DEFAULT_SMALL_SLOTS : In.SmallSlotCount;
     UINT32 LargeSlots = (0 == In.LargeSlotCount) ? FSP_RING_DEFAULT_LARGE_SLOTS : In.LargeSlotCount;
     UINT32 MaxPullBatch = (0 == In.MaxPullBatch) ? FSP_RING_DEFAULT_PULL_BATCH : In.MaxPullBatch;
+    UINT32 AuxSlots = (0 == In.AuxSlotCount) ? FSP_RING_DEFAULT_AUX_SLOTS : In.AuxSlotCount;
 
     if (!FspRingIsPowerOfTwo(SqDepth) || SqDepth < FSP_RING_MIN_QUEUE_DEPTH || SqDepth > FSP_RING_MAX_QUEUE_DEPTH)
         return STATUS_INVALID_PARAMETER;
@@ -2000,24 +2665,29 @@ static NTSTATUS FspRingIoctlAttach(
         return STATUS_INVALID_PARAMETER;
     if (MaxPullBatch < 1U || MaxPullBatch > FSP_RING_MAX_PULL_BATCH)
         return STATUS_INVALID_PARAMETER;
+    if (AuxSlots < FSP_RING_MIN_AUX_SLOTS || AuxSlots > FSP_RING_MAX_AUX_SLOTS)
+        return STATUS_INVALID_PARAMETER;
 
-    SIZE_T SqBytes = 0, CqBytes = 0, SmallBytes = 0, LargeBytes = 0;
+    SIZE_T SqBytes = 0, CqBytes = 0, SmallBytes = 0, LargeBytes = 0, AuxBytes = 0;
     SIZE_T SqOffset = FSP_RING_PAGE_SIZE;
-    SIZE_T CqOffset = 0, SmallOffset = 0, LargeOffset = 0, QueueStride = 0, TotalSize = 0;
+    SIZE_T CqOffset = 0, SmallOffset = 0, LargeOffset = 0, AuxOffset = 0, QueueStride = 0, TotalSize = 0;
 
     if (!NT_SUCCESS(RtlSizeTMult(SqDepth, sizeof(FSP_RING_SQE), &SqBytes)) ||
         !NT_SUCCESS(RtlSizeTMult(CqDepth, sizeof(FSP_RING_CQE), &CqBytes)) ||
         !NT_SUCCESS(RtlSizeTMult(SmallSlots, FSP_RING_SMALL_SLOT_SIZE, &SmallBytes)) ||
-        !NT_SUCCESS(RtlSizeTMult(LargeSlots, FSP_RING_LARGE_SLOT_SIZE, &LargeBytes)))
+        !NT_SUCCESS(RtlSizeTMult(LargeSlots, FSP_RING_LARGE_SLOT_SIZE, &LargeBytes)) ||
+        !NT_SUCCESS(RtlSizeTMult(AuxSlots, FSP_RING_AUX_SLOT_SIZE, &AuxBytes)))
         return STATUS_INTEGER_OVERFLOW;
 
     SqBytes = FSP_FSCTL_ALIGN_UP(SqBytes, FSP_RING_PAGE_SIZE);
     CqBytes = FSP_FSCTL_ALIGN_UP(CqBytes, FSP_RING_PAGE_SIZE);
+    AuxBytes = FSP_FSCTL_ALIGN_UP(AuxBytes, FSP_RING_PAGE_SIZE);
 
     if (!NT_SUCCESS(RtlSizeTAdd(SqOffset, SqBytes, &CqOffset)) ||
         !NT_SUCCESS(RtlSizeTAdd(CqOffset, CqBytes, &SmallOffset)) ||
         !NT_SUCCESS(RtlSizeTAdd(SmallOffset, SmallBytes, &LargeOffset)) ||
-        !NT_SUCCESS(RtlSizeTAdd(LargeOffset, LargeBytes, &QueueStride)) ||
+        !NT_SUCCESS(RtlSizeTAdd(LargeOffset, LargeBytes, &AuxOffset)) ||
+        !NT_SUCCESS(RtlSizeTAdd(AuxOffset, AuxBytes, &QueueStride)) ||
         !NT_SUCCESS(RtlSizeTMult(QueueStride, QueueCount, &TotalSize)))
         return STATUS_INTEGER_OVERFLOW;
 
@@ -2146,8 +2816,9 @@ static NTSTATUS FspRingIoctlAttach(
         Q->FreeInflightStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * SqDepth);
         Q->FreeSmallStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * SmallSlots);
         Q->FreeLargeStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * LargeSlots);
+        Q->FreeAuxStack = (UINT32 *)FspAllocNonPaged(sizeof(UINT32) * AuxSlots);
         if (0 == Q->Inflight || 0 == Q->FreeInflightStack ||
-            0 == Q->FreeSmallStack || 0 == Q->FreeLargeStack)
+            0 == Q->FreeSmallStack || 0 == Q->FreeLargeStack || 0 == Q->FreeAuxStack)
         {
             Status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail_passive;
@@ -2159,6 +2830,7 @@ static NTSTATUS FspRingIoctlAttach(
             Q->Inflight[i].SlotIndex = i;
             Q->Inflight[i].Generation = 0;
             Q->Inflight[i].DataSlotId = FSP_RING_SLOT_NONE;
+            Q->Inflight[i].DataSlotOwnerQueue = q;
             Q->Inflight[i].StateAndGen = FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_FREE, 0);
             Q->FreeInflightStack[i] = SqDepth - 1U - i;
         }
@@ -2171,6 +2843,10 @@ static NTSTATUS FspRingIoctlAttach(
         for (UINT32 i = 0; i < LargeSlots; i++)
             Q->FreeLargeStack[i] = LargeSlots - 1U - i;
         Q->FreeLargeTop = LargeSlots;
+
+        for (UINT32 i = 0; i < AuxSlots; i++)
+            Q->FreeAuxStack[i] = AuxSlots - 1U - i;
+        Q->FreeAuxTop = AuxSlots;
     }
 
     OBJECT_ATTRIBUTES ObjAttr;
@@ -2246,12 +2922,14 @@ static NTSTATUS FspRingIoctlAttach(
     Session->CqMask = CqDepth - 1U;
     Session->SmallSlotCount = SmallSlots;
     Session->LargeSlotCount = LargeSlots;
+    Session->AuxSlotCount = AuxSlots;
     Session->HeaderOffset = FSP_RING_HEADER_OFFSET;
     Session->StatsOffset = FSP_RING_STATS_OFFSET;
     Session->SqOffset = SqOffset;
     Session->CqOffset = CqOffset;
     Session->SmallSlotsOffset = SmallOffset;
     Session->LargeSlotsOffset = LargeOffset;
+    Session->AuxSlotsOffset = AuxOffset;
     Session->SharedStats = (FSP_RING_STATS *)((PUINT8)Session->KernelViewBase + Session->StatsOffset);
 
     for (UINT32 q = 0; q < QueueCount; q++)
@@ -2263,6 +2941,7 @@ static NTSTATUS FspRingIoctlAttach(
         Q->QueueBaseOffset = BaseOff;
         Q->SmallSlotsBaseOffset = BaseOff + SmallOffset;
         Q->LargeSlotsBaseOffset = BaseOff + LargeOffset;
+        Q->AuxSlotsBaseOffset = BaseOff + AuxOffset;
         Q->Header = (FSP_RING_QUEUE_HEADER *)(BasePtr + FSP_RING_HEADER_OFFSET);
         Q->SqEntries = (FSP_RING_SQE *)(BasePtr + SqOffset);
         Q->CqEntries = (FSP_RING_CQE *)(BasePtr + CqOffset);
@@ -2281,6 +2960,8 @@ static NTSTATUS FspRingIoctlAttach(
         Q->Header->Epoch = Session->Epoch;
         Q->Header->KernelState = FSP_RING_STATE_ACTIVE;
         Q->Header->UserState = FSP_RING_USER_INIT;
+        Q->Header->AuxSlotCount = AuxSlots;
+        Q->Header->AuxSlotSize = FSP_RING_AUX_SLOT_SIZE;
     }
     Session->State = FSP_RING_STATE_ACTIVE;
 
@@ -2344,12 +3025,15 @@ static NTSTATUS FspRingIoctlAttach(
     LocalOut.CqOffset = Session->CqOffset;
     LocalOut.SmallSlotsOffset = Session->SmallSlotsOffset;
     LocalOut.LargeSlotsOffset = Session->LargeSlotsOffset;
+    LocalOut.AuxSlotsOffset = Session->AuxSlotsOffset;
     LocalOut.SqCapacity = SqDepth;
     LocalOut.CqCapacity = CqDepth;
     LocalOut.SmallSlotCount = SmallSlots;
     LocalOut.SmallSlotSize = FSP_RING_SMALL_SLOT_SIZE;
     LocalOut.LargeSlotCount = LargeSlots;
     LocalOut.LargeSlotSize = FSP_RING_LARGE_SLOT_SIZE;
+    LocalOut.AuxSlotCount = AuxSlots;
+    LocalOut.AuxSlotSize = FSP_RING_AUX_SLOT_SIZE;
 
     /* RING2C-06：仅对已经历 ExWaitForRundownProtectionReleaseCacheAware 的 rundown 执行 ReInitialize */
     if (Ext->RingRundownNeedsReinit)
@@ -2468,6 +3152,7 @@ static NTSTATUS FspRingDoorbellCore(
                     PIRP CancelIrp = Entry->Irp;
                     Entry->Irp = 0;
                     InterlockedDecrement(&Q->ActiveInflight);
+                    InterlockedDecrement(&Session->TotalActiveInflight);
                     if (0 != CancelIrp)
                     {
                         InterlockedIncrement64(&Q->RingCancelled);
@@ -2587,12 +3272,13 @@ static NTSTATUS FspRingDoorbellCore(
 
             /* 锁外快照本工作线程槽位能力下界与归槽代号（零嵌套锁，且睡前复检归槽代号杜绝归槽漏唤醒窗口） */
             KIRQL Irql;
-            BOOLEAN HasCap, AllowSmall, AllowLarge;
+            BOOLEAN HasCap, AllowSmall, AllowLarge, AllowAux;
             LONG SlotEpochSnap = ReadAcquire(&TargetQ->SlotReturnEpoch);
             KeAcquireSpinLock(&TargetQ->PoolLock, &Irql);
             HasCap = (TargetQ->FreeInflightTop > 0);
             AllowSmall = (TargetQ->FreeSmallTop > 0);
             AllowLarge = (TargetQ->FreeLargeTop > 0);
+            AllowAux = (TargetQ->FreeAuxTop > 0);
             KeReleaseSpinLock(&TargetQ->PoolLock, Irql);
 
             /* 在 PendingLock 下原子复检并压入 LIFO IdleStack：数学上彻底杜绝丢唤醒竞态 */
@@ -2609,7 +3295,7 @@ static NTSTATUS FspRingDoorbellCore(
             }
             else if (Session->PendingCount > 0 &&
                      (ReadAcquire(&TargetQ->SlotReturnEpoch) != SlotEpochSnap ||
-                      (HasCap && FspRingHasEligiblePendingLocked(Session, AllowSmall, AllowLarge))))
+                      (HasCap && FspRingHasEligiblePendingLocked(Session, AllowSmall, AllowLarge, AllowAux))))
             {
                 ShouldRetryPull = TRUE;
             }
@@ -2879,6 +3565,176 @@ static NTSTATUS FspRingIoctlDetach(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS FspRingIoctlInvalidateFileCache(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PIRP Irp,
+    PIO_STACK_LOCATION IrpSp)
+{
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
+
+    if (0 != Ext->VolumeOwnerProcessId && PsGetCurrentProcessId() != Ext->VolumeOwnerProcessId)
+        return STATUS_ACCESS_DENIED;
+    if (IrpSp->Parameters.DeviceIoControl.InputBufferLength < sizeof(FSP_INVALIDATE_FILE_CACHE_IN))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_INVALIDATE_FILE_CACHE_IN In;
+    RtlCopyMemory(&In, Irp->AssociatedIrp.SystemBuffer, sizeof(In));
+
+    if (0 != In.Reserved0 ||
+        0 == In.Flags ||
+        0 != (In.Flags & ~FSP_INVALIDATE_VALID_FLAGS))
+        return STATUS_INVALID_PARAMETER;
+
+    BOOLEAN AllFiles = 0 != (In.Flags & FSP_INVALIDATE_ALL_FILES);
+    if (!AllFiles && 0 == In.UserContext)
+        return STATUS_INVALID_PARAMETER;
+    if (In.Offset > (UINT64)MAXLONGLONG ||
+        (0 != In.Length && In.Length > (UINT64)MAXLONGLONG - In.Offset))
+        return STATUS_INVALID_PARAMETER;
+
+    FSP_FILE_NODE **FileNodes = 0;
+    ULONG FileNodeCount = 0;
+    NTSTATUS Status = FspFileNodeCopyOpenList(FsvolDeviceObject, &FileNodes, &FileNodeCount);
+    if (!NT_SUCCESS(Status))
+        return Status;
+
+    FSP_INVALIDATE_FILE_CACHE_OUT Out;
+    RtlZeroMemory(&Out, sizeof(Out));
+
+    PIRP SavedTopLevelIrp = IoGetTopLevelIrp();
+    IoSetTopLevelIrp(0);
+
+    for (ULONG i = 0; i < FileNodeCount; i++)
+    {
+        FSP_FILE_NODE *FileNode = FileNodes[i];
+        if (!AllFiles && FileNode->UserContext != In.UserContext)
+            continue;
+
+        Out.MatchedFiles++;
+
+        FspFileNodeAcquireExclusive(FileNode, Full);
+
+        if (0 != (In.Flags & FSP_INVALIDATE_FILE_INFO))
+            FspFileNodeInvalidateFileInfo(FileNode);
+
+        if (0 != (In.Flags & FSP_INVALIDATE_DIR_INFO) && FileNode->IsDirectory)
+            FspFileNodeInvalidateDirInfo(FileNode);
+
+        if (!FileNode->IsDirectory &&
+            0 != (In.Flags & (FSP_INVALIDATE_DATA_FLUSH | FSP_INVALIDATE_DATA_PURGE)))
+        {
+            BOOLEAN DoPurge = 0 != (In.Flags & FSP_INVALIDATE_DATA_PURGE);
+            BOOLEAN DidFlushOrPurge = FALSE;
+            NTSTATUS FlushStatus = STATUS_SUCCESS;
+
+            if (0 != FileNode->NonPaged->SectionObjectPointers.DataSectionObject ||
+                0 != FileNode->NonPaged->SectionObjectPointers.SharedCacheMap)
+            {
+                if (0 == In.Length)
+                {
+                    FlushStatus = FspFileNodeFlushAndPurgeCache(FileNode, In.Offset, 0, DoPurge);
+                    DidFlushOrPurge = NT_SUCCESS(FlushStatus);
+                }
+                else
+                {
+                    UINT64 CurOff = In.Offset;
+                    UINT64 Remain = In.Length;
+                    while (0 < Remain)
+                    {
+                        ULONG Chunk = (Remain > 0x40000000ULL) ? 0x40000000UL : (ULONG)Remain;
+                        FlushStatus = FspFileNodeFlushAndPurgeCache(FileNode, CurOff, Chunk, DoPurge);
+                        if (!NT_SUCCESS(FlushStatus))
+                            break;
+                        CurOff += Chunk;
+                        Remain -= Chunk;
+                    }
+                    DidFlushOrPurge = NT_SUCCESS(FlushStatus);
+                }
+
+                if (DoPurge && NT_SUCCESS(FlushStatus) &&
+                    0 == FileNode->NonPaged->SectionObjectPointers.SharedCacheMap &&
+                    0 == FileNode->NonPaged->SectionObjectPointers.ImageSectionObject &&
+                    !MmDoesFileHaveUserWritableReferences(&FileNode->NonPaged->SectionObjectPointers))
+                {
+                    if (MmForceSectionClosed(&FileNode->NonPaged->SectionObjectPointers, FALSE))
+                        FileNode->StandbySkipDataSection = 0;
+                }
+            }
+
+            if (DidFlushOrPurge)
+            {
+                Out.FlushedFiles++;
+                if (DoPurge)
+                    Out.PurgedFiles++;
+            }
+        }
+
+        FspFileNodeRelease(FileNode, Full);
+
+        Out.InvalidatedFiles++;
+        InterlockedIncrement64(&Ext->DiagInvalidatedFiles);
+    }
+
+    IoSetTopLevelIrp(SavedTopLevelIrp);
+    FspFileNodeDeleteList(FileNodes, FileNodeCount);
+
+    if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(Out))
+    {
+        RtlCopyMemory(Irp->AssociatedIrp.SystemBuffer, &Out, sizeof(Out));
+        Irp->IoStatus.Information = sizeof(Out);
+    }
+    else
+    {
+        Irp->IoStatus.Information = 0;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS FspRingIoctlVolDiagSnapshot(
+    PDEVICE_OBJECT FsvolDeviceObject,
+    PIRP Irp,
+    PIO_STACK_LOCATION IrpSp)
+{
+    if (IrpSp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(FSP_VOL_DIAG_SNAPSHOT))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(FsvolDeviceObject);
+    FSP_VOL_DIAG_SNAPSHOT *Snap = (FSP_VOL_DIAG_SNAPSHOT *)Irp->AssociatedIrp.SystemBuffer;
+    RtlZeroMemory(Snap, sizeof(*Snap));
+
+    Snap->Version = FSP_VOL_DIAG_SNAPSHOT_VERSION;
+    Snap->Size = (UINT32)sizeof(*Snap);
+    FspIopGetLookasideStats(&Snap->RequestLookasideHits, &Snap->RequestLookasideMisses);
+    FspFastIoGetLookasideStats(&Snap->FastIoLookasideHits, &Snap->FastIoLookasideMisses);
+    Snap->ConcurrentWriteHits =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagConcurrentWriteHits, 0, 0);
+    Snap->ConcurrentWriteExclusiveFallbacks =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagConcurrentWriteExclusiveFallbacks, 0, 0);
+    Snap->StandbyEvicted =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagStandbyEvicted, 0, 0);
+    Snap->StandbySkipped =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagStandbySkipped, 0, 0);
+    Snap->ZeroMdlWriteHits =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteHits, 0, 0);
+    Snap->ZeroMdlWriteFallbacks =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteFallbacks, 0, 0);
+    Snap->InvalidatedFiles =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagInvalidatedFiles, 0, 0);
+    Snap->FsctlForwarded =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagFsctlForwarded, 0, 0);
+
+    FspRingSnapshotVolumeStats(
+        FsvolDeviceObject,
+        &Snap->RingAttached,
+        &Snap->RingKernelState,
+        &Snap->RingStats);
+    Snap->AsyncInflightPeak = Snap->RingStats.AsyncInflightPeak;
+
+    Irp->IoStatus.Information = sizeof(*Snap);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS FspRingDeviceControl(
     PDEVICE_OBJECT FsctlDeviceObject,
     PIRP Irp,
@@ -2905,6 +3761,14 @@ NTSTATUS FspRingDeviceControl(
         if (0 == FsvolDeviceObject)
             return STATUS_INVALID_DEVICE_REQUEST;
         return FspRingIoctlDetach(FsvolDeviceObject, Irp, IrpSp);
+    case FSP_IOCTL_INVALIDATE_FILE_CACHE:
+        if (0 == FsvolDeviceObject)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        return FspRingIoctlInvalidateFileCache(FsvolDeviceObject, Irp, IrpSp);
+    case FSP_IOCTL_VOL_DIAG_SNAPSHOT:
+        if (0 == FsvolDeviceObject)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        return FspRingIoctlVolDiagSnapshot(FsvolDeviceObject, Irp, IrpSp);
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }

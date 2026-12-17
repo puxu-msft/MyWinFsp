@@ -95,6 +95,14 @@ BOOLEAN FspFastIoWrite(
         FSP_RETURN(Result = TRUE);
     }
 
+    /* 单文件只读快照策略直接拒绝写操作 */
+    UINT32 FilePolicy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+    if (FlagOn(FilePolicy, FSP_FILE_POLICY_IMMUTABLE_DATA))
+    {
+        IoStatus->Status = STATUS_MEDIA_WRITE_PROTECTED;
+        FSP_RETURN(Result = TRUE);
+    }
+
     /* do we have anything to write? */
     if (0 == WriteLength)
         FSP_RETURN(Result = TRUE);
@@ -103,9 +111,10 @@ BOOLEAN FspFastIoWrite(
     if (WriteToEndOfFile)
         FSP_RETURN(Result = FALSE);
 
-    /* does the file support caching? is it write-through? */
+    /* does the file support caching? is it write-through or direct-bypass? */
     if (!FlagOn(FileObject->Flags, FO_CACHE_SUPPORTED) ||
-        FlagOn(FileObject->Flags, FO_WRITE_THROUGH))
+        FlagOn(FileObject->Flags, FO_WRITE_THROUGH) ||
+        FlagOn(FilePolicy, FSP_FILE_POLICY_DIRECT_BYPASS_CACHE))
         FSP_RETURN(Result = FALSE);
 
     /* can we write without flushing? */
@@ -207,6 +216,11 @@ static NTSTATUS FspFsvolWrite(
     if (FileNode->IsDirectory)
         return STATUS_INVALID_PARAMETER;
 
+    /* 单文件只读快照策略直接拒绝写操作 */
+    UINT32 FilePolicy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
+    if (FlagOn(FilePolicy, FSP_FILE_POLICY_IMMUTABLE_DATA))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+
     /* do we have anything to write? */
     if (0 == IrpSp->Parameters.Write.Length)
     {
@@ -216,6 +230,7 @@ static NTSTATUS FspFsvolWrite(
 
     /* are we doing cached or non-cached I/O? */
     if (FlagOn(FileObject->Flags, FO_CACHE_SUPPORTED) &&
+        !FlagOn(FilePolicy, FSP_FILE_POLICY_DIRECT_BYPASS_CACHE) &&
         !FlagOn(Irp->Flags, IRP_PAGING_IO | IRP_NOCACHE))
         Result = FspFsvolWriteCached(FsvolDeviceObject, Irp, IrpSp, IoIsOperationSynchronous(Irp));
     else
@@ -450,22 +465,42 @@ static NTSTATUS FspFsvolWriteNonCached(
     if (FspIoqStopped(FspFsvolDeviceExtension(FsvolDeviceObject)->Ioq))
         return FspFsvolDeviceStoppedStatus(FsvolDeviceObject);
 
-    /* probe and lock the user buffer */
-    Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
-    if (!NT_SUCCESS(Result))
-        return Result;
-
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension =
         FspFsvolDeviceExtension(FsvolDeviceObject);
+
+    /*
+     * [长期有效] FSP-Ring v2 免 MDL 安全直拷前置判断：
+     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、长度 <= 1 MiB 且 Ring 活跃时，
+     * 延迟 FspLockUserBuffer；若任何分支需要跨线程重投递（WorkItem / Oplock 异步等待）或退回经典 IOQ，
+     * 必须仍在当前客户端线程 PASSIVE_LEVEL 立即执行 FspLockUserBuffer 锁页，绝不在非原进程解引用裸 UserBuffer。
+     */
+    BOOLEAN DeferredMdlLock =
+        0 == Irp->MdlAddress &&
+        UserMode == Irp->RequestorMode &&
+        !PagingIo &&
+        PASSIVE_LEVEL == KeGetCurrentIrql() &&
+        0 < WriteLength &&
+        WriteLength <= FSP_RING_MAX_PAYLOAD_SIZE &&
+        FspRingIsActive(FsvolDeviceExtension);
+
+    if (!DeferredMdlLock)
+    {
+        /* probe and lock the user buffer */
+        Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+        if (!NT_SUCCESS(Result))
+            return Result;
+    }
+
+    BOOLEAN AllowConcurrentWrite = FspFileNodeAllowsConcurrentNonCachedWrite(FsvolDeviceExtension, FileNode);
     BOOLEAN SharedLock = FALSE;
 
     /*
-     * 安全的非缓存并发覆盖写：仅当卷显式开启 ConcurrentNonCachedWrite 且满足全部前置条件
+     * 安全的非缓存并发覆盖写：当卷或单文件策略开启并发非缓存覆盖写且满足全部前置条件
      * （非 PagingIo、非追加写、非命名流、无偏移溢出、无活跃缓存/Standby 节、文件信息未过期且
-     * WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行，避免 QD>1 争抢排他锁
-     * 掉入 System ExpWorkerThread 串行化；任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
+     * WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行；
+     * 任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
      */
-    if (FsvolDeviceExtension->VolumeParams.ConcurrentNonCachedWrite &&
+    if (AllowConcurrentWrite &&
         !PagingIo &&
         !WriteToEndOfFile &&
         0 == FileNode->MainFileNode &&
@@ -477,7 +512,15 @@ static NTSTATUS FspFsvolWriteNonCached(
         Success = DEBUGTEST(90) &&
             FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, CanWait);
         if (!Success)
+        {
+            if (DeferredMdlLock)
+            {
+                Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+                if (!NT_SUCCESS(Result))
+                    return Result;
+            }
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+        }
 
         UINT64 FileInfoExp = (UINT64)ReadAcquire64((volatile LONG64 *)&FileNode->FileInfoExpirationTime);
         UINT64 CurFileSize = (UINT64)FileNode->Header.FileSize.QuadPart;
@@ -488,11 +531,17 @@ static NTSTATUS FspFsvolWriteNonCached(
             (UINT64)WriteOffset.QuadPart + WriteLength <= CurFileSize)
         {
             SharedLock = TRUE;
+            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteHits);
         }
         else
         {
             FspFileNodeRelease(FileNode, Full);
+            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
         }
+    }
+    else if (AllowConcurrentWrite && !PagingIo)
+    {
+        InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
     }
 
 acquire_exclusive:
@@ -502,12 +551,32 @@ acquire_exclusive:
         Success = DEBUGTEST(90) &&
             FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, CanWait);
         if (!Success)
+        {
+            if (DeferredMdlLock)
+            {
+                Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+                if (!NT_SUCCESS(Result))
+                    return Result;
+            }
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+        }
     }
 
     /* perform oplock check */
     if (!PagingIo)
     {
+        if (DeferredMdlLock && FsRtlCurrentOplock(FspFileNodeAddrOfOplock(FileNode)))
+        {
+            /* 存在活跃 Oplock 可能异步挂起 IRP 并在非客户端线程续跑：必须在客户端线程先行锁页 */
+            Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+            if (!NT_SUCCESS(Result))
+            {
+                FspFileNodeRelease(FileNode, Full);
+                return Result;
+            }
+            DeferredMdlLock = FALSE;
+        }
+
         Result = FspFileNodeOplockCheckAsync(
             FileNode, FspFileNodeAcquireFull, FspFsvolWriteNonCached,
             Irp);
@@ -535,12 +604,19 @@ acquire_exclusive:
             /* 并发缓存读抢先初始化了 DataSectionObject：释放共享锁退回排他刷缓路径 */
             FspFileNodeRelease(FileNode, Full);
             SharedLock = FALSE;
+            InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteExclusiveFallbacks);
             goto acquire_exclusive;
         }
 
         if (!CanWait)
         {
             FspFileNodeRelease(FileNode, Full);
+            if (DeferredMdlLock)
+            {
+                Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+                if (!NT_SUCCESS(Result))
+                    return Result;
+            }
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
         }
 
@@ -587,7 +663,9 @@ acquire_exclusive:
 
     FspFileNodeSetOwner(FileNode, Full, Request);
     FspIopRequestContext(Request, RequestIrp) =
-        (PVOID)((UINT_PTR)Irp | (SharedLock ? FSP_WRITE_CONTEXT_SHARED_FLAG : 0));
+        (PVOID)((UINT_PTR)Irp |
+            (SharedLock ? FSP_WRITE_CONTEXT_SHARED_FLAG : 0) |
+            (DeferredMdlLock ? FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG : 0));
 
     FSP_STATISTICS *Statistics = FspFsvolDeviceStatistics(FsvolDeviceObject);
     if (PagingIo)
@@ -773,7 +851,7 @@ static VOID FspFsvolWriteNonCachedRequestFini(FSP_FSCTL_TRANSACT_REQ *Request, P
 {
     PAGED_CODE();
 
-    PIRP Irp = (PIRP)((UINT_PTR)Context[RequestIrp] & ~FSP_WRITE_CONTEXT_SHARED_FLAG);
+    PIRP Irp = (PIRP)((UINT_PTR)Context[RequestIrp] & ~FSP_WRITE_CONTEXT_FLAGS_MASK);
 
     if ((UINT_PTR)Context[RequestCookie] & 1)
     {

@@ -70,6 +70,8 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
     PWSTR VolumePrefix = 0;
     PWSTR RootSddl = 0;
     BOOLEAN EnableRing = FALSE;
+    BOOLEAN EnableRingAsync = FALSE;
+    ULONG RingAsyncDelayUs = 0;
     FSP_RING_CLIENT_CONFIG RingConfig = { 0 };
     PWSTR RingStatsPath = 0;
     PWSTR StopEventName = 0;
@@ -106,6 +108,12 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
                 argtol(RingConfig.SmallSlotCount);
             else if (0 == wcscmp(argp[0], L"--ring-large-slots"))
                 argtol(RingConfig.LargeSlotCount);
+            else if (0 == wcscmp(argp[0], L"--ring-aux-slots"))
+                argtol(RingConfig.AuxSlotCount);
+            else if (0 == wcscmp(argp[0], L"--ring-async"))
+                EnableRingAsync = TRUE;
+            else if (0 == wcscmp(argp[0], L"--ring-async-delay-us"))
+                argtol(RingAsyncDelayUs);
             else if (0 == wcscmp(argp[0], L"--ring-stats"))
                 argtos(RingStatsPath);
             else if (0 == wcscmp(argp[0], L"--ring-fi-bad-cqe"))
@@ -221,6 +229,8 @@ NTSTATUS SvcStart(FSP_SERVICE *Service, ULONG argc, PWSTR *argv)
 
     if (EnableRing)
     {
+        if (EnableRingAsync)
+            MemfsConfigureRingAsync(Memfs, TRUE, RingAsyncDelayUs);
         Result = MemfsConfigureRing(Memfs, &RingConfig, RingStatsPath);
         if (!NT_SUCCESS(Result))
         {

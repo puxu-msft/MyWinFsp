@@ -479,6 +479,7 @@ static NTSTATUS FspFileSystemOpCreate_FileCreate(FSP_FILE_SYSTEM *FileSystem,
     Response->IoStatus.Information = FILE_CREATED;
     SetFileContext(Response->Rsp.Create.Opened, FullContext);
     Response->Rsp.Create.Opened.GrantedAccess = GrantedAccess;
+    Response->Rsp.Create.Opened.FilePolicy = OpenFileInfo.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
     memcpy(&Response->Rsp.Create.Opened.FileInfo,
         &OpenFileInfo.FileInfo, sizeof OpenFileInfo.FileInfo);
     return STATUS_SUCCESS;
@@ -528,6 +529,7 @@ static NTSTATUS FspFileSystemOpCreate_FileOpen(FSP_FILE_SYSTEM *FileSystem,
     Response->IoStatus.Information = FILE_OPENED;
     SetFileContext(Response->Rsp.Create.Opened, FullContext);
     Response->Rsp.Create.Opened.GrantedAccess = GrantedAccess;
+    Response->Rsp.Create.Opened.FilePolicy = OpenFileInfo.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
     memcpy(&Response->Rsp.Create.Opened.FileInfo,
         &OpenFileInfo.FileInfo, sizeof OpenFileInfo.FileInfo);
     return STATUS_SUCCESS;
@@ -629,6 +631,7 @@ static NTSTATUS FspFileSystemOpCreate_FileOpenIf(FSP_FILE_SYSTEM *FileSystem,
     Response->IoStatus.Information = Create ? FILE_CREATED : FILE_OPENED;
     SetFileContext(Response->Rsp.Create.Opened, FullContext);
     Response->Rsp.Create.Opened.GrantedAccess = GrantedAccess;
+    Response->Rsp.Create.Opened.FilePolicy = OpenFileInfo.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
     memcpy(&Response->Rsp.Create.Opened.FileInfo,
         &OpenFileInfo.FileInfo, sizeof OpenFileInfo.FileInfo);
     return STATUS_SUCCESS;
@@ -667,6 +670,7 @@ static NTSTATUS FspFileSystemOpCreate_FileOverwrite(FSP_FILE_SYSTEM *FileSystem,
     Response->IoStatus.Information = FILE_OVERWRITTEN;
     SetFileContext(Response->Rsp.Create.Opened, FullContext);
     Response->Rsp.Create.Opened.GrantedAccess = GrantedAccess;
+    Response->Rsp.Create.Opened.FilePolicy = OpenFileInfo.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
     memcpy(&Response->Rsp.Create.Opened.FileInfo,
         &OpenFileInfo.FileInfo, sizeof OpenFileInfo.FileInfo);
     return STATUS_SUCCESS;
@@ -756,6 +760,7 @@ static NTSTATUS FspFileSystemOpCreate_FileOverwriteIf(FSP_FILE_SYSTEM *FileSyste
         (Supersede ? FILE_SUPERSEDED : FILE_OVERWRITTEN);
     SetFileContext(Response->Rsp.Create.Opened, FullContext);
     Response->Rsp.Create.Opened.GrantedAccess = GrantedAccess;
+    Response->Rsp.Create.Opened.FilePolicy = OpenFileInfo.FilePolicy & FSP_FILE_POLICY_VALID_MASK;
     memcpy(&Response->Rsp.Create.Opened.FileInfo,
         &OpenFileInfo.FileInfo, sizeof OpenFileInfo.FileInfo);
     return STATUS_SUCCESS;
@@ -1352,6 +1357,15 @@ FSP_API NTSTATUS FspFileSystemOpQueryDirectory(FSP_FILE_SYSTEM *FileSystem,
     return Result;
 }
 
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA)
+#endif
+#ifndef FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX
+#define FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX \
+    CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 229, METHOD_BUFFERED, FILE_WRITE_DATA)
+#endif
+
 FSP_API NTSTATUS FspFileSystemOpFileSystemControl(FSP_FILE_SYSTEM *FileSystem,
     FSP_FSCTL_TRANSACT_REQ *Request, FSP_FSCTL_TRANSACT_RSP *Response)
 {
@@ -1404,6 +1418,117 @@ FSP_API NTSTATUS FspFileSystemOpFileSystemControl(FSP_FILE_SYSTEM *FileSystem,
                 (PWSTR)Request->Buffer,
                 ReparseData,
                 Request->Req.FileSystemControl.Buffer.Size);
+        }
+        break;
+    case FSCTL_DUPLICATE_EXTENTS_TO_FILE:
+    case FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX:
+        if (0 != FileSystem->Interface->DuplicateExtents &&
+            Request->Req.FileSystemControl.Buffer.Size >= sizeof(FSP_FSCTL_DUPLICATE_EXTENTS_REQ))
+        {
+            const FSP_FSCTL_DUPLICATE_EXTENTS_REQ *Payload =
+                (const FSP_FSCTL_DUPLICATE_EXTENTS_REQ *)
+                    (Request->Buffer + Request->Req.FileSystemControl.Buffer.Offset);
+            FSP_FSCTL_TRANSACT_FULL_CONTEXT SrcFullCtx;
+            SrcFullCtx.UserContext = Payload->SrcUserContext;
+            SrcFullCtx.UserContext2 = Payload->SrcUserContext2;
+            PVOID SrcFileContext = FileSystem->UmFileContextIsFullContext ?
+                (PVOID)&SrcFullCtx :
+                (PVOID)(FileSystem->UmFileContextIsUserContext2 ?
+                    SrcFullCtx.UserContext2 : SrcFullCtx.UserContext);
+            FSP_FSCTL_FILE_INFO DstFileInfo;
+            memset(&DstFileInfo, 0, sizeof(DstFileInfo));
+
+            Result = FileSystem->Interface->DuplicateExtents(FileSystem,
+                SrcFileContext,
+                (PVOID)ValOfFileContext(Request->Req.FileSystemControl),
+                Payload->SourceFileOffset,
+                Payload->TargetFileOffset,
+                Payload->ByteCount,
+                Payload->Flags,
+                &DstFileInfo);
+            if (NT_SUCCESS(Result))
+            {
+                memcpy(Response->Buffer, &DstFileInfo, sizeof(DstFileInfo));
+                Response->Size = (UINT16)(sizeof *Response + sizeof(DstFileInfo));
+                Response->Rsp.FileSystemControl.Buffer.Offset = 0;
+                Response->Rsp.FileSystemControl.Buffer.Size = sizeof(DstFileInfo);
+            }
+        }
+        break;
+    case FSCTL_SET_SPARSE:
+        if (0 != FileSystem->Interface->SetSparse &&
+            Request->Req.FileSystemControl.Buffer.Size >= sizeof(FSP_FSCTL_SET_SPARSE_REQ))
+        {
+            const FSP_FSCTL_SET_SPARSE_REQ *Payload =
+                (const FSP_FSCTL_SET_SPARSE_REQ *)
+                    (Request->Buffer + Request->Req.FileSystemControl.Buffer.Offset);
+            FSP_FSCTL_FILE_INFO FileInfo;
+            memset(&FileInfo, 0, sizeof(FileInfo));
+
+            Result = FileSystem->Interface->SetSparse(FileSystem,
+                (PVOID)ValOfFileContext(Request->Req.FileSystemControl),
+                0 != Payload->SetSparse,
+                &FileInfo);
+            if (NT_SUCCESS(Result))
+            {
+                memcpy(Response->Buffer, &FileInfo, sizeof(FileInfo));
+                Response->Size = (UINT16)(sizeof *Response + sizeof(FileInfo));
+                Response->Rsp.FileSystemControl.Buffer.Offset = 0;
+                Response->Rsp.FileSystemControl.Buffer.Size = sizeof(FileInfo);
+            }
+        }
+        break;
+    case FSCTL_SET_ZERO_DATA:
+        if (0 != FileSystem->Interface->SetZeroData &&
+            Request->Req.FileSystemControl.Buffer.Size >= sizeof(FSP_FSCTL_SET_ZERO_DATA_REQ))
+        {
+            const FSP_FSCTL_SET_ZERO_DATA_REQ *Payload =
+                (const FSP_FSCTL_SET_ZERO_DATA_REQ *)
+                    (Request->Buffer + Request->Req.FileSystemControl.Buffer.Offset);
+            FSP_FSCTL_FILE_INFO FileInfo;
+            memset(&FileInfo, 0, sizeof(FileInfo));
+
+            Result = FileSystem->Interface->SetZeroData(FileSystem,
+                (PVOID)ValOfFileContext(Request->Req.FileSystemControl),
+                Payload->FileOffset,
+                Payload->BeyondFinalZero,
+                &FileInfo);
+            if (NT_SUCCESS(Result))
+            {
+                memcpy(Response->Buffer, &FileInfo, sizeof(FileInfo));
+                Response->Size = (UINT16)(sizeof *Response + sizeof(FileInfo));
+                Response->Rsp.FileSystemControl.Buffer.Offset = 0;
+                Response->Rsp.FileSystemControl.Buffer.Size = sizeof(FileInfo);
+            }
+        }
+        break;
+    case FSCTL_QUERY_ALLOCATED_RANGES:
+        if (0 != FileSystem->Interface->QueryAllocatedRanges &&
+            Request->Req.FileSystemControl.Buffer.Size >= sizeof(FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ))
+        {
+            const FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ *Payload =
+                (const FSP_FSCTL_QUERY_ALLOCATED_RANGES_REQ *)
+                    (Request->Buffer + Request->Req.FileSystemControl.Buffer.Offset);
+            ULONG MaxOut = Payload->MaxOutputLength;
+            if (MaxOut > FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX)
+                MaxOut = FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX;
+            ULONG BytesTransferred = 0;
+
+            Result = FileSystem->Interface->QueryAllocatedRanges(FileSystem,
+                (PVOID)ValOfFileContext(Request->Req.FileSystemControl),
+                Payload->FileOffset,
+                Payload->Length,
+                Response->Buffer,
+                MaxOut,
+                &BytesTransferred);
+            if (NT_SUCCESS(Result) || STATUS_BUFFER_OVERFLOW == Result)
+            {
+                if (BytesTransferred > MaxOut)
+                    BytesTransferred = MaxOut;
+                Response->Size = (UINT16)(sizeof *Response + BytesTransferred);
+                Response->Rsp.FileSystemControl.Buffer.Offset = 0;
+                Response->Rsp.FileSystemControl.Buffer.Size = (UINT16)BytesTransferred;
+            }
         }
         break;
     }

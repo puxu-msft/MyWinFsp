@@ -386,6 +386,16 @@ typedef struct _MEMFS
     WCHAR VolumeLabel[32];
 #if !defined(MEMFS_NO_RING)
     BOOLEAN RingEnabled;
+    BOOLEAN RingAsyncEnabled;
+    ULONG RingAsyncDelayUs;
+    volatile LONG AsyncStopping;
+    volatile LONG AsyncInflight;
+    volatile LONG64 SqeWriteThroughSeen;
+    volatile LONG64 SqePrioritySeen;
+    volatile LONG64 SqeCallerPidNonZero;
+    volatile LONG64 SqeLastCallerPid;
+    volatile LONG SqeLastPriorityHint;
+    volatile LONG64 AsyncDispatchedCount;
     FSP_RING_CLIENT_CONFIG RingConfig;
     FSP_RING_CLIENT *RingClient;
     PWSTR RingStatsPath;
@@ -1272,6 +1282,18 @@ static NTSTATUS Create(FSP_FILE_SYSTEM *FileSystem,
     *PFileNode = FileNode;
     MemfsFileNodeGetFileInfo(FileNode, FileInfo);
 
+#if !defined(MEMFS_NO_RING)
+    {
+        FSP_FSCTL_OPEN_FILE_INFO *OpenFileInfo = FspFileSystemGetOpenFileInfo(FileInfo);
+        if (0 != wcsstr(FileNode->FileName, L"__policy_cw__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE;
+        if (0 != wcsstr(FileNode->FileName, L"__policy_nocw__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE;
+        if (0 != wcsstr(FileNode->FileName, L"__policy_direct__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_DIRECT_BYPASS_CACHE;
+    }
+#endif
+
 #if defined(MEMFS_NAME_NORMALIZATION)
     if (MemfsFileNodeMapIsCaseInsensitive(Memfs->FileNodeMap))
     {
@@ -1324,6 +1346,20 @@ static NTSTATUS Open(FSP_FILE_SYSTEM *FileSystem,
     MemfsFileNodeReference(FileNode);
     *PFileNode = FileNode;
     MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+
+#if !defined(MEMFS_NO_RING)
+    {
+        FSP_FSCTL_OPEN_FILE_INFO *OpenFileInfo = FspFileSystemGetOpenFileInfo(FileInfo);
+        if (0 != wcsstr(FileNode->FileName, L"__policy_cw__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_CONCURRENT_NONCACHED_WRITE;
+        if (0 != wcsstr(FileNode->FileName, L"__policy_nocw__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_DISABLE_CONCURRENT_WRITE;
+        if (0 != wcsstr(FileNode->FileName, L"__policy_immutable__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_IMMUTABLE_DATA;
+        if (0 != wcsstr(FileNode->FileName, L"__policy_direct__"))
+            OpenFileInfo->FilePolicy |= FSP_FILE_POLICY_DIRECT_BYPASS_CACHE;
+    }
+#endif
 
 #if defined(MEMFS_NAME_NORMALIZATION)
     if (MemfsFileNodeMapIsCaseInsensitive(Memfs->FileNodeMap))
@@ -1527,6 +1563,28 @@ static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,
     MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)FileNode0;
     UINT64 EndOffset;
     NTSTATUS Result;
+
+#if !defined(MEMFS_NO_RING)
+    {
+        MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
+        FSP_RING_SQE_INFO SqeInfo;
+        if (Memfs->RingEnabled && FspRingGetCurrentSqeInfo(&SqeInfo))
+        {
+            if (0 != (SqeInfo.Flags & FSP_RING_SQE_FLAG_WRITE_THROUGH))
+                InterlockedIncrement64(&Memfs->SqeWriteThroughSeen);
+            if (0 != SqeInfo.CallerPid)
+            {
+                InterlockedIncrement64(&Memfs->SqeCallerPidNonZero);
+                InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)SqeInfo.CallerPid);
+            }
+            if (0 != SqeInfo.IoPriorityHint)
+            {
+                InterlockedIncrement64(&Memfs->SqePrioritySeen);
+                InterlockedExchange(&Memfs->SqeLastPriorityHint, (LONG)SqeInfo.IoPriorityHint);
+            }
+        }
+    }
+#endif
 
     /* 覆盖写走共享 DataLock 支持同文件多核并发写；仅当需扩张文件大小或 WriteToEndOfFile 时走排他锁 */
     if (ConstrainedIo)
@@ -2316,6 +2374,26 @@ static NTSTATUS GetStreamInfo(FSP_FILE_SYSTEM *FileSystem,
 #endif
 
 #if defined(MEMFS_CONTROL)
+#if !defined(MEMFS_NO_RING)
+#define MEMFS_IOCTL_INVALIDATE_SELF     \
+    CTL_CODE(0x8000 + 'M', 'I', METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define MEMFS_IOCTL_VOL_DIAG_SNAPSHOT   \
+    CTL_CODE(0x8000 + 'M', 'D', METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define MEMFS_IOCTL_GET_SQE_AUDIT       \
+    CTL_CODE(0x8000 + 'M', 'S', METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _MEMFS_SQE_AUDIT_OUT
+{
+    UINT64 WriteThroughSeen;
+    UINT64 PrioritySeen;
+    UINT64 CallerPidNonZero;
+    UINT64 LastCallerPid;
+    UINT64 AsyncDispatchedCount;
+    UINT32 LastPriorityHint;
+    UINT32 Reserved0;
+} MEMFS_SQE_AUDIT_OUT;
+#endif
+
 static NTSTATUS Control(FSP_FILE_SYSTEM *FileSystem,
     PVOID FileNode, UINT32 ControlCode,
     PVOID InputBuffer, ULONG InputBufferLength,
@@ -2342,6 +2420,61 @@ static NTSTATUS Control(FSP_FILE_SYSTEM *FileSystem,
         *PBytesTransferred = InputBufferLength;
         return STATUS_SUCCESS;
     }
+
+#if !defined(MEMFS_NO_RING)
+    if (MEMFS_IOCTL_INVALIDATE_SELF == ControlCode)
+    {
+        if (InputBufferLength < sizeof(FSP_INVALIDATE_FILE_CACHE_IN) ||
+            OutputBufferLength < sizeof(FSP_INVALIDATE_FILE_CACHE_OUT))
+            return STATUS_BUFFER_TOO_SMALL;
+        FSP_INVALIDATE_FILE_CACHE_IN In;
+        memcpy(&In, InputBuffer, sizeof(In));
+        if (0 == (In.Flags & FSP_INVALIDATE_ALL_FILES) && 0 == In.UserContext)
+            In.UserContext = (UINT64)(UINT_PTR)FileNode;
+        FSP_INVALIDATE_FILE_CACHE_OUT Out;
+        memset(&Out, 0, sizeof(Out));
+        NTSTATUS St = FspFileSystemInvalidateFileCache(FileSystem, &In, &Out);
+        if (NT_SUCCESS(St))
+        {
+            memcpy(OutputBuffer, &Out, sizeof(Out));
+            *PBytesTransferred = sizeof(Out);
+        }
+        return St;
+    }
+
+    if (MEMFS_IOCTL_VOL_DIAG_SNAPSHOT == ControlCode)
+    {
+        if (OutputBufferLength < sizeof(FSP_VOL_DIAG_SNAPSHOT))
+            return STATUS_BUFFER_TOO_SMALL;
+        FSP_VOL_DIAG_SNAPSHOT Snap;
+        memset(&Snap, 0, sizeof(Snap));
+        NTSTATUS St = FspFileSystemGetVolDiagSnapshot(FileSystem, &Snap);
+        if (NT_SUCCESS(St))
+        {
+            memcpy(OutputBuffer, &Snap, sizeof(Snap));
+            *PBytesTransferred = sizeof(Snap);
+        }
+        return St;
+    }
+
+    if (MEMFS_IOCTL_GET_SQE_AUDIT == ControlCode)
+    {
+        if (OutputBufferLength < sizeof(MEMFS_SQE_AUDIT_OUT))
+            return STATUS_BUFFER_TOO_SMALL;
+        MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
+        MEMFS_SQE_AUDIT_OUT Audit;
+        memset(&Audit, 0, sizeof(Audit));
+        Audit.WriteThroughSeen = (UINT64)InterlockedCompareExchange64(&Memfs->SqeWriteThroughSeen, 0, 0);
+        Audit.PrioritySeen = (UINT64)InterlockedCompareExchange64(&Memfs->SqePrioritySeen, 0, 0);
+        Audit.CallerPidNonZero = (UINT64)InterlockedCompareExchange64(&Memfs->SqeCallerPidNonZero, 0, 0);
+        Audit.LastCallerPid = (UINT64)InterlockedCompareExchange64(&Memfs->SqeLastCallerPid, 0, 0);
+        Audit.AsyncDispatchedCount = (UINT64)InterlockedCompareExchange64(&Memfs->AsyncDispatchedCount, 0, 0);
+        Audit.LastPriorityHint = (UINT32)InterlockedCompareExchange(&Memfs->SqeLastPriorityHint, 0, 0);
+        memcpy(OutputBuffer, &Audit, sizeof(Audit));
+        *PBytesTransferred = sizeof(Audit);
+        return STATUS_SUCCESS;
+    }
+#endif
 
     return STATUS_INVALID_DEVICE_REQUEST;
 }
@@ -2403,6 +2536,237 @@ static VOID DispatcherStopped(FSP_FILE_SYSTEM *FileSystem,
     BOOLEAN Normally)
 {
     FspFileSystemStopServiceIfNecessary(FileSystem, Normally);
+}
+#endif
+
+#if !defined(MEMFS_NO_RING)
+static NTSTATUS DuplicateExtents(FSP_FILE_SYSTEM *FileSystem,
+    PVOID SrcFileNode0, PVOID DstFileNode0,
+    UINT64 SourceFileOffset, UINT64 TargetFileOffset, UINT64 ByteCount, UINT32 Flags,
+    FSP_FSCTL_FILE_INFO *DstFileInfo)
+{
+    (VOID)FileSystem;
+    (VOID)Flags;
+    MEMFS_FILE_NODE *SrcNode = (MEMFS_FILE_NODE *)SrcFileNode0;
+    MEMFS_FILE_NODE *DstNode = (MEMFS_FILE_NODE *)DstFileNode0;
+    if (0 == SrcNode || 0 == DstNode)
+        return STATUS_INVALID_PARAMETER;
+
+    if (SrcNode == DstNode)
+    {
+        AcquireSRWLockExclusive(&DstNode->DataLock);
+        if (SourceFileOffset > DstNode->FileInfo.FileSize ||
+            ByteCount > DstNode->FileInfo.FileSize - SourceFileOffset ||
+            TargetFileOffset > DstNode->FileInfo.FileSize ||
+            ByteCount > DstNode->FileInfo.FileSize - TargetFileOffset)
+        {
+            ReleaseSRWLockExclusive(&DstNode->DataLock);
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (0 < ByteCount)
+            memmove((PUINT8)DstNode->FileData + TargetFileOffset,
+                (PUINT8)SrcNode->FileData + SourceFileOffset, (size_t)ByteCount);
+        DstNode->FileInfo.LastWriteTime = DstNode->FileInfo.ChangeTime = MemfsGetSystemTime();
+        MemfsFileNodeGetFileInfo(DstNode, DstFileInfo);
+        ReleaseSRWLockExclusive(&DstNode->DataLock);
+        return STATUS_SUCCESS;
+    }
+
+    BOOLEAN SrcFirst = (UINT_PTR)SrcNode < (UINT_PTR)DstNode;
+    if (SrcFirst)
+    {
+        AcquireSRWLockShared(&SrcNode->DataLock);
+        AcquireSRWLockExclusive(&DstNode->DataLock);
+    }
+    else
+    {
+        AcquireSRWLockExclusive(&DstNode->DataLock);
+        AcquireSRWLockShared(&SrcNode->DataLock);
+    }
+
+    NTSTATUS Result = STATUS_SUCCESS;
+    if (SourceFileOffset > SrcNode->FileInfo.FileSize ||
+        ByteCount > SrcNode->FileInfo.FileSize - SourceFileOffset ||
+        TargetFileOffset > DstNode->FileInfo.FileSize ||
+        ByteCount > DstNode->FileInfo.FileSize - TargetFileOffset)
+    {
+        Result = STATUS_INVALID_PARAMETER;
+    }
+    else
+    {
+        if (0 < ByteCount)
+            memcpy((PUINT8)DstNode->FileData + TargetFileOffset,
+                (PUINT8)SrcNode->FileData + SourceFileOffset, (size_t)ByteCount);
+        DstNode->FileInfo.LastWriteTime = DstNode->FileInfo.ChangeTime = MemfsGetSystemTime();
+        MemfsFileNodeGetFileInfo(DstNode, DstFileInfo);
+    }
+
+    if (SrcFirst)
+    {
+        ReleaseSRWLockExclusive(&DstNode->DataLock);
+        ReleaseSRWLockShared(&SrcNode->DataLock);
+    }
+    else
+    {
+        ReleaseSRWLockShared(&SrcNode->DataLock);
+        ReleaseSRWLockExclusive(&DstNode->DataLock);
+    }
+    return Result;
+}
+
+static NTSTATUS SetSparse(FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileNode0, BOOLEAN EnableSparse,
+    FSP_FSCTL_FILE_INFO *FileInfo)
+{
+    (VOID)FileSystem;
+    MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)FileNode0;
+    if (0 == FileNode)
+        return STATUS_INVALID_PARAMETER;
+
+    AcquireSRWLockExclusive(&FileNode->DataLock);
+    if (EnableSparse)
+        FileNode->FileInfo.FileAttributes |= FILE_ATTRIBUTE_SPARSE_FILE;
+    else
+        FileNode->FileInfo.FileAttributes &= ~FILE_ATTRIBUTE_SPARSE_FILE;
+    FileNode->FileInfo.ChangeTime = MemfsGetSystemTime();
+    MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+    ReleaseSRWLockExclusive(&FileNode->DataLock);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SetZeroData(FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileNode0, UINT64 FileOffset, UINT64 BeyondFinalZero,
+    FSP_FSCTL_FILE_INFO *FileInfo)
+{
+    (VOID)FileSystem;
+    MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)FileNode0;
+    if (0 == FileNode || BeyondFinalZero < FileOffset)
+        return STATUS_INVALID_PARAMETER;
+
+    AcquireSRWLockExclusive(&FileNode->DataLock);
+    if (FileOffset < FileNode->FileInfo.FileSize && BeyondFinalZero > FileOffset)
+    {
+        UINT64 End = BeyondFinalZero;
+        if (End > FileNode->FileInfo.FileSize)
+            End = FileNode->FileInfo.FileSize;
+        memset((PUINT8)FileNode->FileData + FileOffset, 0, (size_t)(End - FileOffset));
+    }
+    FileNode->FileInfo.LastWriteTime = FileNode->FileInfo.ChangeTime = MemfsGetSystemTime();
+    MemfsFileNodeGetFileInfo(FileNode, FileInfo);
+    ReleaseSRWLockExclusive(&FileNode->DataLock);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN MemfsIsBlockAllZero(const UINT8 *Buf, size_t Len)
+{
+    size_t i = 0;
+    for (; i + sizeof(UINT64) <= Len; i += sizeof(UINT64))
+    {
+        UINT64 v = 0;
+        memcpy(&v, Buf + i, sizeof(v));
+        if (0 != v)
+            return FALSE;
+    }
+    for (; i < Len; i++)
+        if (0 != Buf[i])
+            return FALSE;
+    return TRUE;
+}
+
+static NTSTATUS QueryAllocatedRanges(FSP_FILE_SYSTEM *FileSystem,
+    PVOID FileNode0, UINT64 FileOffset, UINT64 Length,
+    PVOID OutputBuffer, ULONG OutputLength, PULONG PBytesTransferred)
+{
+    (VOID)FileSystem;
+    MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)FileNode0;
+    *PBytesTransferred = 0;
+    if (0 == FileNode)
+        return STATUS_INVALID_PARAMETER;
+
+    AcquireSRWLockShared(&FileNode->DataLock);
+    UINT64 FileSize = FileNode->FileInfo.FileSize;
+    if (0 == Length || FileOffset >= FileSize)
+    {
+        ReleaseSRWLockShared(&FileNode->DataLock);
+        return STATUS_SUCCESS;
+    }
+
+    UINT64 End = (Length > FileSize - FileOffset) ? FileSize : (FileOffset + Length);
+    PFILE_ALLOCATED_RANGE_BUFFER Ranges = (PFILE_ALLOCATED_RANGE_BUFFER)OutputBuffer;
+    ULONG MaxRanges = OutputLength / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+    ULONG Count = 0;
+    NTSTATUS Result = STATUS_SUCCESS;
+
+    if (0 == (FileNode->FileInfo.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE))
+    {
+        if (0 == MaxRanges)
+        {
+            ReleaseSRWLockShared(&FileNode->DataLock);
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        Ranges[0].FileOffset.QuadPart = (LONGLONG)FileOffset;
+        Ranges[0].Length.QuadPart = (LONGLONG)(End - FileOffset);
+        *PBytesTransferred = sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+        ReleaseSRWLockShared(&FileNode->DataLock);
+        return STATUS_SUCCESS;
+    }
+
+    const UINT64 Gran = 4096ULL;
+    UINT64 Cur = (FileOffset / Gran) * Gran;
+    BOOLEAN InRun = FALSE;
+    UINT64 RunStart = 0;
+    UINT64 RunEnd = 0;
+
+    while (Cur < End)
+    {
+        UINT64 SegStart = (Cur < FileOffset) ? FileOffset : Cur;
+        UINT64 SegEnd = Cur + Gran;
+        if (SegEnd > End)
+            SegEnd = End;
+
+        BOOLEAN NonZero = !MemfsIsBlockAllZero(
+            (const UINT8 *)FileNode->FileData + SegStart, (size_t)(SegEnd - SegStart));
+
+        if (NonZero)
+        {
+            if (!InRun)
+            {
+                InRun = TRUE;
+                RunStart = SegStart;
+            }
+            RunEnd = SegEnd;
+        }
+        else if (InRun)
+        {
+            if (Count >= MaxRanges)
+            {
+                Result = STATUS_BUFFER_OVERFLOW;
+                InRun = FALSE;
+                break;
+            }
+            Ranges[Count].FileOffset.QuadPart = (LONGLONG)RunStart;
+            Ranges[Count].Length.QuadPart = (LONGLONG)(RunEnd - RunStart);
+            Count++;
+            InRun = FALSE;
+        }
+        Cur += Gran;
+    }
+
+    if (InRun)
+    {
+        if (Count >= MaxRanges)
+            Result = STATUS_BUFFER_OVERFLOW;
+        else
+        {
+            Ranges[Count].FileOffset.QuadPart = (LONGLONG)RunStart;
+            Ranges[Count].Length.QuadPart = (LONGLONG)(RunEnd - RunStart);
+            Count++;
+        }
+    }
+
+    *PBytesTransferred = Count * sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+    ReleaseSRWLockShared(&FileNode->DataLock);
+    return Result;
 }
 #endif
 
@@ -2479,6 +2843,12 @@ static FSP_FILE_SYSTEM_INTERFACE MemfsInterface =
     DispatcherStopped,
 #else
     0,
+#endif
+#if !defined(MEMFS_NO_RING)
+    DuplicateExtents,
+    SetSparse,
+    SetZeroData,
+    QueryAllocatedRanges,
 #endif
 };
 
@@ -2575,6 +2945,9 @@ NTSTATUS MemfsCreateFunnel(
 #endif
     VolumeParams.FlushAndPurgeOnCleanup = FlushAndPurgeOnCleanup;
     VolumeParams.ConcurrentNonCachedWrite = ConcurrentNonCachedWrite;
+#if !defined(MEMFS_NO_RING)
+    VolumeParams.SupportsExtentAndSparseFsctl = 1;
+#endif
 #if defined(MEMFS_CONTROL)
     VolumeParams.DeviceControl = 1;
 #endif
@@ -2654,29 +3027,173 @@ NTSTATUS MemfsCreateFunnel(
 }
 
 #if !defined(MEMFS_NO_RING)
+typedef struct _MEMFS_RING_ASYNC_WORK
+{
+    MEMFS *Memfs;
+    FSP_RING_CLIENT *Client;
+    MEMFS_FILE_NODE *FileNode;
+    FSP_RING_SQE Sqe;
+    PVOID DataBuffer;
+    UINT32 OriginQueueId;
+} MEMFS_RING_ASYNC_WORK;
+
+static VOID CALLBACK MemfsRingAsyncWorkCallback(PTP_CALLBACK_INSTANCE Instance, PVOID Context)
+{
+    (VOID)Instance;
+    MEMFS_RING_ASYNC_WORK *Work = (MEMFS_RING_ASYNC_WORK *)Context;
+    MEMFS *Memfs = Work->Memfs;
+    FSP_FILE_SYSTEM *FileSystem = Memfs->FileSystem;
+
+    if (0 < Memfs->RingAsyncDelayUs)
+    {
+        LARGE_INTEGER Freq, T0, T1;
+        QueryPerformanceFrequency(&Freq);
+        QueryPerformanceCounter(&T0);
+        LONGLONG TargetTicks = (Freq.QuadPart * (LONGLONG)Memfs->RingAsyncDelayUs) / 1000000LL;
+        if (Memfs->RingAsyncDelayUs >= 1000)
+            Sleep(Memfs->RingAsyncDelayUs / 1000);
+        else
+        {
+            do { YieldProcessor(); QueryPerformanceCounter(&T1); }
+            while ((T1.QuadPart - T0.QuadPart) < TargetTicks);
+        }
+    }
+
+    FSP_RING_CQE Cqe;
+    memset(&Cqe, 0, sizeof(Cqe));
+    Cqe.RequestId = Work->Sqe.RequestId;
+    Cqe.Kind = Work->Sqe.Kind;
+
+    ULONG BytesTransferred = 0;
+    NTSTATUS Status = STATUS_INVALID_DEVICE_REQUEST;
+    if (FspFsctlTransactReadKind == Work->Sqe.Kind)
+    {
+        Status = Read(FileSystem, Work->FileNode, Work->DataBuffer,
+            Work->Sqe.Op.Read.Offset, Work->Sqe.Op.Read.Length, &BytesTransferred);
+        if (NT_SUCCESS(Status))
+        {
+            Cqe.BytesTransferred = BytesTransferred;
+            Cqe.IoStatus.Information = BytesTransferred;
+        }
+    }
+    else if (FspFsctlTransactWriteKind == Work->Sqe.Kind)
+    {
+        Status = Write(FileSystem, Work->FileNode, Work->DataBuffer,
+            Work->Sqe.Op.Write.Offset, Work->Sqe.Op.Write.Length,
+            (UINT64)-1LL == Work->Sqe.Op.Write.Offset,
+            0 != Work->Sqe.Op.Write.ConstrainedIo,
+            &BytesTransferred, &Cqe.Op.Write.FileInfo);
+        if (NT_SUCCESS(Status))
+        {
+            Cqe.Flags |= FSP_RING_CQE_FLAG_HAS_FILE_INFO;
+            Cqe.BytesTransferred = BytesTransferred;
+            Cqe.IoStatus.Information = BytesTransferred;
+        }
+    }
+    Cqe.IoStatus.Status = (UINT32)Status;
+
+    /* 跨队列乱序提交 CQE（若多队列则交由下一队列 CQ 投递，验证真异步跨队列乱序完成） */
+    UINT32 QCount = Memfs->RingConfig.QueueCount ? Memfs->RingConfig.QueueCount : FSP_RING_DEFAULT_QUEUES;
+    UINT32 TargetQ = (QCount > 1) ? ((Work->OriginQueueId + 1U) % QCount) : Work->OriginQueueId;
+    (VOID)FspRingCompleteAsync(Work->Client, TargetQ, &Cqe, TRUE);
+
+    MemfsFileNodeDereference(Work->FileNode);
+    free(Work);
+    InterlockedDecrement(&Memfs->AsyncInflight);
+}
+
+static BOOLEAN MemfsRingAsyncHandler(
+    FSP_RING_CLIENT *Client,
+    const FSP_RING_SQE *Sqe,
+    const FSP_RING_ASYNC_CONTEXT *Ctx,
+    PVOID HandlerContext)
+{
+    MEMFS *Memfs = (MEMFS *)HandlerContext;
+    if (0 == Memfs || 0 != InterlockedCompareExchange(&Memfs->AsyncStopping, 0, 0))
+        return FALSE;
+
+    if (FspFsctlTransactReadKind != Sqe->Kind && FspFsctlTransactWriteKind != Sqe->Kind)
+        return FALSE;
+    if (0 == Ctx->FileContext)
+        return FALSE;
+
+    if (0 != (Sqe->Flags & FSP_RING_SQE_FLAG_WRITE_THROUGH))
+        InterlockedIncrement64(&Memfs->SqeWriteThroughSeen);
+    if (0 != Sqe->CallerPid)
+    {
+        InterlockedIncrement64(&Memfs->SqeCallerPidNonZero);
+        InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)Sqe->CallerPid);
+    }
+    if (0 != Sqe->IoPriorityHint)
+    {
+        InterlockedIncrement64(&Memfs->SqePrioritySeen);
+        InterlockedExchange(&Memfs->SqeLastPriorityHint, (LONG)Sqe->IoPriorityHint);
+    }
+
+    MEMFS_RING_ASYNC_WORK *Work = (MEMFS_RING_ASYNC_WORK *)malloc(sizeof(*Work));
+    if (0 == Work)
+        return FALSE;
+
+    MEMFS_FILE_NODE *FileNode = (MEMFS_FILE_NODE *)Ctx->FileContext;
+    MemfsFileNodeReference(FileNode);
+    Work->Memfs = Memfs;
+    Work->Client = Client;
+    Work->FileNode = FileNode;
+    Work->Sqe = *Sqe;
+    Work->DataBuffer = Ctx->DataBuffer;
+    Work->OriginQueueId = Ctx->QueueId;
+
+    InterlockedIncrement(&Memfs->AsyncInflight);
+    if (!TrySubmitThreadpoolCallback(MemfsRingAsyncWorkCallback, Work, 0))
+    {
+        InterlockedDecrement(&Memfs->AsyncInflight);
+        MemfsFileNodeDereference(FileNode);
+        free(Work);
+        return FALSE;
+    }
+
+    InterlockedIncrement64(&Memfs->AsyncDispatchedCount);
+    return TRUE;
+}
+
+NTSTATUS MemfsConfigureRingAsync(
+    MEMFS *Memfs,
+    BOOLEAN EnableAsync,
+    ULONG AsyncDelayUs)
+{
+    if (0 == Memfs)
+        return STATUS_INVALID_PARAMETER;
+    Memfs->RingAsyncEnabled = EnableAsync;
+    Memfs->RingAsyncDelayUs = AsyncDelayUs;
+    return STATUS_SUCCESS;
+}
+
 static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
 {
     FspServiceLog(EVENTLOG_INFORMATION_TYPE,
-        L"FSP-Ring stats: Queues=%lu Routed=%llu (Read=%llu Write=%llu QueryInfo=%llu) "
+        L"FSP-Ring v2 stats: Queues=%lu Routed=%llu (R=%llu W=%llu QInfo=%llu Flush=%llu SetInfo=%llu QDir=%llu) "
         L"Completions=%llu Cancelled=%llu Fallback=%llu Doorbell=%llu (FastIo=%llu) "
-        L"SlotExhausted=%llu StaleCqe=%llu InvalidCqe=%llu "
-        L"ActiveInflight=%lu SmallInUse=%lu LargeInUse=%lu",
+        L"ZeroMdlW=%llu/%llu CrossQ=%llu PeakInflight=%lu SlotExhausted=%llu StaleCqe=%llu InvalidCqe=%llu",
         (unsigned long)Stats->QueueCount,
         (unsigned long long)Stats->RingRequestsRouted,
         (unsigned long long)Stats->ReadRequestsRouted,
         (unsigned long long)Stats->WriteRequestsRouted,
         (unsigned long long)Stats->QueryInfoRequestsRouted,
+        (unsigned long long)Stats->FlushRequestsRouted,
+        (unsigned long long)Stats->SetInfoRequestsRouted,
+        (unsigned long long)Stats->QueryDirRequestsRouted,
         (unsigned long long)Stats->RingCompletions,
         (unsigned long long)Stats->RingCancelled,
         (unsigned long long)Stats->FallbackCount,
         (unsigned long long)Stats->DoorbellCalls,
         (unsigned long long)Stats->FastIoDoorbellCalls,
+        (unsigned long long)Stats->ZeroMdlWriteHits,
+        (unsigned long long)Stats->ZeroMdlWriteFallbacks,
+        (unsigned long long)Stats->CrossQueueCqeCompletions,
+        (unsigned long)Stats->AsyncInflightPeak,
         (unsigned long long)Stats->SlotExhausted,
         (unsigned long long)Stats->StaleCqeDropped,
-        (unsigned long long)Stats->InvalidCqeDropped,
-        (unsigned long)Stats->ActiveInflight,
-        (unsigned long)Stats->SmallSlotsInUse,
-        (unsigned long)Stats->LargeSlotsInUse);
+        (unsigned long long)Stats->InvalidCqeDropped);
 
     if (0 == Memfs->RingStatsPath || L'\0' == Memfs->RingStatsPath[0])
         return;
@@ -2695,7 +3212,7 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
     }
     snprintf(QueueJson + QPos, sizeof(QueueJson) - (size_t)QPos, "]");
 
-    char JsonBuf[2048];
+    char JsonBuf[2560];
     int Len = snprintf(JsonBuf, sizeof(JsonBuf),
         "{\n"
         "  \"QueueCount\": %lu,\n"
@@ -2704,6 +3221,9 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         "  \"ReadRequestsRouted\": %llu,\n"
         "  \"WriteRequestsRouted\": %llu,\n"
         "  \"QueryInfoRequestsRouted\": %llu,\n"
+        "  \"FlushRequestsRouted\": %llu,\n"
+        "  \"SetInfoRequestsRouted\": %llu,\n"
+        "  \"QueryDirRequestsRouted\": %llu,\n"
         "  \"RingCompletions\": %llu,\n"
         "  \"RingCancelled\": %llu,\n"
         "  \"FallbackCount\": %llu,\n"
@@ -2714,9 +3234,14 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         "  \"InvalidCqeDropped\": %llu,\n"
         "  \"UserWakeupsSignaled\": %llu,\n"
         "  \"KernelWakeupsSignaled\": %llu,\n"
+        "  \"ZeroMdlWriteHits\": %llu,\n"
+        "  \"ZeroMdlWriteFallbacks\": %llu,\n"
+        "  \"CrossQueueCqeCompletions\": %llu,\n"
         "  \"ActiveInflight\": %lu,\n"
+        "  \"AsyncInflightPeak\": %lu,\n"
         "  \"SmallSlotsInUse\": %lu,\n"
-        "  \"LargeSlotsInUse\": %lu\n"
+        "  \"LargeSlotsInUse\": %lu,\n"
+        "  \"AuxSlotsInUse\": %lu\n"
         "}\n",
         (unsigned long)Stats->QueueCount,
         QueueJson,
@@ -2724,6 +3249,9 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         (unsigned long long)Stats->ReadRequestsRouted,
         (unsigned long long)Stats->WriteRequestsRouted,
         (unsigned long long)Stats->QueryInfoRequestsRouted,
+        (unsigned long long)Stats->FlushRequestsRouted,
+        (unsigned long long)Stats->SetInfoRequestsRouted,
+        (unsigned long long)Stats->QueryDirRequestsRouted,
         (unsigned long long)Stats->RingCompletions,
         (unsigned long long)Stats->RingCancelled,
         (unsigned long long)Stats->FallbackCount,
@@ -2734,9 +3262,14 @@ static VOID MemfsWriteRingStats(MEMFS *Memfs, const FSP_RING_STATS *Stats)
         (unsigned long long)Stats->InvalidCqeDropped,
         (unsigned long long)Stats->UserWakeupsSignaled,
         (unsigned long long)Stats->KernelWakeupsSignaled,
+        (unsigned long long)Stats->ZeroMdlWriteHits,
+        (unsigned long long)Stats->ZeroMdlWriteFallbacks,
+        (unsigned long long)Stats->CrossQueueCqeCompletions,
         (unsigned long)Stats->ActiveInflight,
+        (unsigned long)Stats->AsyncInflightPeak,
         (unsigned long)Stats->SmallSlotsInUse,
-        (unsigned long)Stats->LargeSlotsInUse);
+        (unsigned long)Stats->LargeSlotsInUse,
+        (unsigned long)Stats->AuxSlotsInUse);
     if (Len <= 0)
         return;
 
@@ -2763,6 +3296,12 @@ NTSTATUS MemfsConfigureRing(
         Memfs->RingConfig = *Config;
     else
         memset(&Memfs->RingConfig, 0, sizeof(Memfs->RingConfig));
+
+    if (Memfs->RingAsyncEnabled)
+    {
+        Memfs->RingConfig.AsyncHandler = MemfsRingAsyncHandler;
+        Memfs->RingConfig.AsyncHandlerContext = Memfs;
+    }
 
     if (0 != Memfs->RingStatsPath)
     {
@@ -2852,6 +3391,10 @@ NTSTATUS MemfsStart(MEMFS *Memfs)
 VOID MemfsStop(MEMFS *Memfs)
 {
 #if !defined(MEMFS_NO_RING)
+    InterlockedExchange(&Memfs->AsyncStopping, 1);
+    while (0 != InterlockedCompareExchange(&Memfs->AsyncInflight, 0, 0))
+        Sleep(1);
+
     if (0 != Memfs->RingClient)
     {
         FSP_RING_STATS FinalStats;
