@@ -479,9 +479,10 @@ static NTSTATUS FspFsvolWriteNonCached(
 
     /*
      * [长期有效] FSP-Ring v2 免 MDL 安全直拷前置判断：
-     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、长度 <= 1 MiB、
-     * 未挂载 FSP-Passthrough Extent 映射且 Ring 活跃时，延迟 FspLockUserBuffer；
-     * 若挂载了 PassthroughMap 则直接前置锁页供下层直通 IRP 零拷贝复用 Irp->MdlAddress；
+     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、未挂载 FSP-Passthrough Extent 映射、
+     * Ring 活跃且满足小块低并发物理门控（WriteLength <= FSP_RING_ZERO_MDL_MAX_SIZE 且 RingHighConcurrency == 0）时，
+     * 延迟 FspLockUserBuffer；超过 16 KiB（含 64 KiB / 1 MiB）或高并发写直接前置锁页，由多核服务端并行拷贝至本核 L2 热槽；
+     * 若挂载了 PassthroughMap 亦直接前置锁页供下层直通 IRP 零拷贝复用 Irp->MdlAddress；
      * 若任何分支需要跨线程重投递（WorkItem / Oplock 异步等待）、并发命中新挂 PassthroughMap
      * 或退回经典 IOQ，必须先释放 FileNode 锁并在当前客户端线程 PASSIVE_LEVEL 执行 FspLockUserBuffer，
      * 绝不在非原进程解引用裸 UserBuffer，也不持 FCB 锁触发 MmProbeAndLockPages。
@@ -492,9 +493,7 @@ static NTSTATUS FspFsvolWriteNonCached(
         !PagingIo &&
         !HasPassthroughMap &&
         PASSIVE_LEVEL == KeGetCurrentIrql() &&
-        0 < WriteLength &&
-        WriteLength <= FSP_RING_MAX_PAYLOAD_SIZE &&
-        FspRingIsActive(FsvolDeviceExtension);
+        FspRingShouldDeferWriteMdl(FsvolDeviceExtension, WriteLength);
 
     if (!DeferredMdlLock)
     {
@@ -561,7 +560,12 @@ static NTSTATUS FspFsvolWriteNonCached(
             SharedLock = TRUE;
             SharedAllowsFallback = CanConcurrentWrite;
             if (CanConcurrentWrite)
-                InterlockedIncrement64(&FsvolDeviceExtension->DiagConcurrentWriteHits);
+            {
+                ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
+                WriteNoFence64(
+                    &FsvolDeviceExtension->DiagCpuSlots[CpuSlot].ConcurrentWriteHits,
+                    ReadNoFence64(&FsvolDeviceExtension->DiagCpuSlots[CpuSlot].ConcurrentWriteHits) + 1LL);
+            }
         }
         else
         {

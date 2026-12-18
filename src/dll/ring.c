@@ -532,10 +532,10 @@ static __declspec(noinline) VOID FspRingExecuteSqeGuarded(
 static inline VOID FspRingExecuteSqe(
     FSP_RING_USER_QUEUE *Queue,
     const FSP_RING_SQE *Sqe,
-    FSP_RING_CQE *OutCqe)
+    FSP_RING_CQE *OutCqe,
+    DWORD TlsIdx)
 {
     FSP_RING_SQE_INFO Info;
-    DWORD TlsIdx = FspRingGetSqeTlsIndex();
 
     memset(OutCqe, 0, sizeof(*OutCqe));
     OutCqe->RequestId = Sqe->RequestId;
@@ -644,6 +644,8 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
 {
     FSP_RING_USER_QUEUE *Queue = (FSP_RING_USER_QUEUE *)Param;
     FSP_RING_CLIENT *Client = Queue->Client;
+    const BOOLEAN AsyncMode = (0 != Client->AsyncHandler);
+    const DWORD SqeTlsIdx = FspRingGetSqeTlsIndex();
 
     InterlockedExchange(&Queue->Header->UserState, FSP_RING_USER_RUNNING);
 
@@ -667,7 +669,7 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 Queue->LocalSqHead++;
 
                 /* 真异步模式：先推进 SqHead 交回槽位给内核继续发包，由 AsyncHandler 接管后任意线程乱序完成 */
-                if (0 != Client->AsyncHandler)
+                if (AsyncMode)
                 {
                     FspRingPublishSqHead(Queue);
                     if (FspRingTryDispatchAsync(Queue, &LocalSqe))
@@ -675,17 +677,28 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 }
 
                 FSP_RING_CQE LocalCqe;
-                FspRingExecuteSqe(Queue, &LocalSqe, &LocalCqe);
+                FspRingExecuteSqe(Queue, &LocalSqe, &LocalCqe, SqeTlsIdx);
 
-                AcquireSRWLockExclusive(&Queue->CqWriteLock);
-                if (!FspRingEnsureCqSpaceLocked(Queue, 1, TRUE))
+                /* 同步模式本队列 CQ 仅由唯一泵线程独占写入，零 SRWLOCK 原子开销；仅异步模式持锁与外部线程互斥 */
+                if (AsyncMode)
                 {
+                    AcquireSRWLockExclusive(&Queue->CqWriteLock);
+                    if (!FspRingEnsureCqSpaceLocked(Queue, 1, TRUE))
+                    {
+                        ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+                        goto exit_loop;
+                    }
+                    FspRingPushCqe(Queue, &LocalCqe);
+                    Unflushed++;
                     ReleaseSRWLockExclusive(&Queue->CqWriteLock);
-                    goto exit_loop;
                 }
-                FspRingPushCqe(Queue, &LocalCqe);
-                Unflushed++;
-                ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+                else
+                {
+                    if (!FspRingEnsureCqSpaceLocked(Queue, 1, FALSE))
+                        goto exit_loop;
+                    FspRingPushCqe(Queue, &LocalCqe);
+                    Unflushed++;
+                }
 
                 if (0 != Client->FaultInjectBadCqe && 0 == Client->FaultInjectedDone)
                 {
@@ -694,9 +707,16 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 }
                 else if (Unflushed >= FSP_RING_USER_CQ_BATCH_FLUSH && (i + 1U) < avail)
                 {
-                    AcquireSRWLockExclusive(&Queue->CqWriteLock);
-                    FspRingPublishCursors(Queue);
-                    ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+                    if (AsyncMode)
+                    {
+                        AcquireSRWLockExclusive(&Queue->CqWriteLock);
+                        FspRingPublishCursors(Queue);
+                        ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+                    }
+                    else
+                    {
+                        FspRingPublishCursors(Queue);
+                    }
                     NTSTATUS MidSt = FspRingFastDoorbellCall(
                         Client->VolumeHandle,
                         Queue->QueueId,
@@ -707,16 +727,23 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
                 }
             }
 
-            AcquireSRWLockExclusive(&Queue->CqWriteLock);
-            FspRingPublishCursors(Queue);
-            ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+            if (AsyncMode)
+            {
+                AcquireSRWLockExclusive(&Queue->CqWriteLock);
+                FspRingPublishCursors(Queue);
+                ReleaseSRWLockExclusive(&Queue->CqWriteLock);
+            }
+            else
+            {
+                FspRingPublishCursors(Queue);
+            }
 
             BOOLEAN Stopping =
                 (0 != InterlockedCompareExchange(&Client->StopRequested, 0, 0)) ||
                 (FSP_RING_STATE_ACTIVE != ReadAcquire(&Queue->Header->KernelState));
 
             UINT32 DoorbellFlags = 0;
-            if (0 < Unflushed || 0 != Client->AsyncHandler)
+            if (0 < Unflushed || AsyncMode)
                 DoorbellFlags |= FSP_RING_DOORBELL_FLAG_DRAIN_CQ;
             if (!Stopping)
                 DoorbellFlags |= FSP_RING_DOORBELL_FLAG_WAIT_SQ;
@@ -914,6 +941,8 @@ FSP_API NTSTATUS FspRingClientStart(FSP_RING_CLIENT *Client)
         if (0 != Client->Queues[q].PumpThread)
             return STATUS_INVALID_PARAMETER;
     }
+
+    (VOID)FspRingGetSqeTlsIndex();
 
     Client->NeedGuard =
         (FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE != Client->FileSystem->OpGuardStrategy) ||
@@ -1120,7 +1149,7 @@ FSP_API BOOLEAN FspRingGetCurrentSqeInfo(FSP_RING_SQE_INFO *OutInfo)
     if (0 == OutInfo)
         return FALSE;
 
-    DWORD TlsIdx = FspRingGetSqeTlsIndex();
+    DWORD TlsIdx = g_FspRingSqeTlsIndex;
     if (TLS_OUT_OF_INDEXES == TlsIdx)
         return FALSE;
 

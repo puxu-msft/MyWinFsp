@@ -82,6 +82,10 @@ extern "C" {
 #define FSP_RING_SMALL_SLOT_SIZE        (64U * 1024U)
 #define FSP_RING_LARGE_SLOT_SIZE        (1024U * 1024U)
 #define FSP_RING_MAX_PAYLOAD_SIZE       FSP_RING_LARGE_SLOT_SIZE
+/* [长期有效] 免 MDL 客户端直拷单次载荷上限（16 KiB = 4 页）：
+ * 小块低并发写直拷省去锁页/映射延迟；>16 KiB（含 64 KiB / 1 MiB）与高并发写走前置锁页 + 多核服务端本核 L2 热槽并行拷贝，
+ * 避免单客户端核串行拷贝与跨核 RFO 乒乓触发服务端睡眠/唤醒悬崖。 */
+#define FSP_RING_ZERO_MDL_MAX_SIZE      (16U * 1024U)
 
 /* AuxArena 槽位布局（用于 QueryDirectory 零裸指针有界收发）：
  *   [0x00000..0x007FF] Pattern (2 KiB, NUL 结尾 UTF-16LE)

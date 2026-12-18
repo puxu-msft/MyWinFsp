@@ -36,6 +36,8 @@
 #define FSP_RING_CQ_DRAIN_BATCH             8U
 #define FSP_RING_SLOT_KIND_PRECOPIED        4U /* 仅内核内部 PendingCsq 标记：客户端已完成免 MDL 直拷且自带 DataSlot */
 
+C_ASSERT(FSP_RING_ZERO_MDL_MAX_SIZE <= FSP_RING_SMALL_SLOT_SIZE);
+
 #define FSP_RING_PRECOPY_TAG_BIT            0x80000000U
 static inline PVOID FspRingPackPreCopyTag(UINT32 SlotKind, UINT32 OwnerQ, UINT32 SlotId)
 {
@@ -141,6 +143,8 @@ typedef __declspec(align(64)) struct _FSP_RING_QUEUE
     volatile LONG64 UserWakeupsSignaled;
     volatile LONG64 KernelWakeupsSignaled;
     volatile LONG64 CrossQueueCqeCompletions;
+    volatile LONG64 ZeroMdlWriteHits;
+    volatile LONG64 ZeroMdlWriteFallbacks;
     volatile LONG ActiveInflight;
 } FSP_RING_QUEUE;
 
@@ -204,12 +208,11 @@ typedef struct _FSP_RING_SESSION
     UINT64 LargeSlotsOffset;
     UINT64 AuxSlotsOffset;
 
-    /* 全局只读统计镜像指针（Queue 0 Page 0）与会话级计数器 */
+    /* 全局只读统计镜像指针（Queue 0 Page 0）与会话级计数器（64B 独立缓存行防 False Sharing） */
     FSP_RING_STATS *SharedStats;
     volatile LONG64 FallbackCount;
-    volatile LONG64 ZeroMdlWriteHits;
-    volatile LONG64 ZeroMdlWriteFallbacks;
-    volatile LONG TotalActiveInflight;
+    volatile LONG PreferredPreCopyQueue;
+    __declspec(align(64)) volatile LONG TotalActiveInflight;
     volatile LONG AsyncInflightPeak;
 
     /* 轻量级守护进程存活/故障看门狗线程（热路径零唤醒） */
@@ -429,6 +432,8 @@ static BOOLEAN FspRingValidateCqeLayout(const FSP_RING_CQE *Cqe)
 
 static inline VOID FspRingTrackInflightPeak(FSP_RING_SESSION *Session, LONG CurTotal)
 {
+    if (CurTotal <= ReadNoFence(&Session->AsyncInflightPeak))
+        return;
     for (;;)
     {
         LONG Peak = ReadAcquire(&Session->AsyncInflightPeak);
@@ -437,6 +442,17 @@ static inline VOID FspRingTrackInflightPeak(FSP_RING_SESSION *Session, LONG CurT
         if (InterlockedCompareExchange(&Session->AsyncInflightPeak, CurTotal, Peak) == Peak)
             return;
     }
+}
+
+/* [长期有效] 仅在并发态 0<->1 实际跳变时写入 Ext->RingHighConcurrency，稳态高 QD 或 QD=1 均为 0 写纯 L1 Shared 读 */
+static inline VOID FspRingUpdateHighConcurrencyHint(
+    FSP_RING_SESSION *Session,
+    LONG TotalLoad)
+{
+    FSP_FSVOL_DEVICE_EXTENSION *Ext = FspFsvolDeviceExtension(Session->FsvolDeviceObject);
+    LONG WantBusy = (TotalLoad >= 2L) ? 1L : 0L;
+    if (ReadNoFence(&Ext->RingHighConcurrency) != WantBusy)
+        WriteRelease(&Ext->RingHighConcurrency, WantBusy);
 }
 
 static BOOLEAN FspRingIsPowerOfTwo(UINT32 Value)
@@ -448,8 +464,6 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
 {
     RtlZeroMemory(OutStats, sizeof(*OutStats));
     OutStats->FallbackCount = (UINT64)InterlockedCompareExchange64(&Session->FallbackCount, 0, 0);
-    OutStats->ZeroMdlWriteHits = (UINT64)InterlockedCompareExchange64(&Session->ZeroMdlWriteHits, 0, 0);
-    OutStats->ZeroMdlWriteFallbacks = (UINT64)InterlockedCompareExchange64(&Session->ZeroMdlWriteFallbacks, 0, 0);
     OutStats->AsyncInflightPeak = (UINT32)ReadAcquire(&Session->AsyncInflightPeak);
     OutStats->QueueCount = Session->QueueCount;
 
@@ -491,6 +505,8 @@ static VOID FspRingSnapshotStats(FSP_RING_SESSION *Session, FSP_RING_STATS *OutS
         OutStats->UserWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->UserWakeupsSignaled, 0, 0);
         OutStats->KernelWakeupsSignaled += (UINT64)InterlockedCompareExchange64(&Q->KernelWakeupsSignaled, 0, 0);
         OutStats->CrossQueueCqeCompletions += (UINT64)InterlockedCompareExchange64(&Q->CrossQueueCqeCompletions, 0, 0);
+        OutStats->ZeroMdlWriteHits += (UINT64)InterlockedCompareExchange64(&Q->ZeroMdlWriteHits, 0, 0);
+        OutStats->ZeroMdlWriteFallbacks += (UINT64)InterlockedCompareExchange64(&Q->ZeroMdlWriteFallbacks, 0, 0);
         OutStats->ActiveInflight += (UINT32)InterlockedCompareExchange(&Q->ActiveInflight, 0, 0);
         OutStats->SmallSlotsInUse += SmallInUse;
         OutStats->LargeSlotsInUse += LargeInUse;
@@ -560,6 +576,7 @@ static NTSTATUS FspRingPendingInsertIrpEx(PIO_CSQ Csq, PIRP Irp, PVOID InsertCon
 
     InsertTailList(&Session->PendingList, &Irp->Tail.Overlay.ListEntry);
     LONG newPending = InterlockedIncrement(&Session->PendingCount);
+    FspRingUpdateHighConcurrencyHint(Session, newPending + ReadNoFence(&Session->TotalActiveInflight));
 
     /* 在同一 PendingLock 下按 LIFO 决定是否唤醒 1 名最近刚热过的空闲工作线程：
      * - 轻载/QD1：ActiveWorkers==0 时仅唤醒栈顶 1 核（持续热 Cache，零额外唤醒）；
@@ -586,7 +603,9 @@ static VOID FspRingPendingRemoveIrp(PIO_CSQ Csq, PIRP Irp)
 {
     FSP_RING_SESSION *Session = CONTAINING_RECORD(Csq, FSP_RING_SESSION, PendingCsq);
     RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
-    InterlockedDecrement(&Session->PendingCount);
+    LONG remPending = InterlockedDecrement(&Session->PendingCount);
+    if (0 == remPending && 0 == ReadNoFence(&Session->TotalActiveInflight))
+        FspRingUpdateHighConcurrencyHint(Session, 0);
 }
 
 static VOID FspRingReturnDataSlot(
@@ -752,7 +771,8 @@ static BOOLEAN FspRingTryReserveDataSlotAnyQueue(
     UINT32 *PSlotId,
     UINT64 *PDataOffset)
 {
-    UINT32 StartQ = KeGetCurrentProcessorNumber() % Session->QueueCount;
+    /* 优先从 LIFO 栈顶即将唤醒的热工作线程队列借槽，实现同队列 L2 亲和与单把 PoolLock 归还 */
+    UINT32 StartQ = ((UINT32)ReadNoFence(&Session->PreferredPreCopyQueue)) % Session->QueueCount;
     for (UINT32 n = 0; n < Session->QueueCount; n++)
     {
         UINT32 q = (StartQ + n) % Session->QueueCount;
@@ -1381,6 +1401,7 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
 
     UINT32 CommittedCount = 0;
     UINT32 CanceledCount = 0;
+    UINT32 CommitIndices[FSP_RING_MAX_PULL_BATCH];
     FSP_RING_INFLIGHT_ENTRY *CanceledEntries[FSP_RING_MAX_PULL_BATCH];
     PIRP CanceledIrps[FSP_RING_MAX_PULL_BATCH];
     ULONG CommittedRead = 0, CommittedWrite = 0, CommittedQInfo = 0;
@@ -1388,39 +1409,46 @@ static ULONG FspRingPullBatchForWorker(FSP_RING_SESSION *Session, FSP_RING_QUEUE
 
     for (UINT32 k = 0; k < PreparedCount; k++)
     {
-        FSP_RING_INFLIGHT_ENTRY *Entry = PreparedEntries[k];
-        PIRP Irp = PreparedIrps[k];
-        if (Irp->Cancel)
+        if (PreparedIrps[k]->Cancel)
         {
-            CanceledEntries[CanceledCount] = Entry;
-            CanceledIrps[CanceledCount] = Irp;
+            CanceledEntries[CanceledCount] = PreparedEntries[k];
+            CanceledIrps[CanceledCount] = PreparedIrps[k];
             CanceledCount++;
             continue;
         }
-        UINT32 sqIdx = (Queue->LocalSqTail + CommittedCount) & Session->SqMask;
-
-        Entry->Irp = Irp;
-        InterlockedIncrement(&Queue->ActiveInflight);
-        LONG curTotal = InterlockedIncrement(&Session->TotalActiveInflight);
-        FspRingTrackInflightPeak(Session, curTotal);
-        InterlockedExchange(&Entry->StateAndGen,
-            FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, Entry->Generation));
-        RtlCopyMemory(&Queue->SqEntries[sqIdx], &LocalSqes[k], sizeof(FSP_RING_SQE));
-        CommittedCount++;
-        switch (LocalSqes[k].Kind)
-        {
-        case FspFsctlTransactReadKind: CommittedRead++; break;
-        case FspFsctlTransactWriteKind: CommittedWrite++; break;
-        case FspFsctlTransactQueryInformationKind: CommittedQInfo++; break;
-        case FspFsctlTransactFlushBuffersKind: CommittedFlush++; break;
-        case FspFsctlTransactSetInformationKind: CommittedSetInfo++; break;
-        case FspFsctlTransactQueryDirectoryKind: CommittedQDir++; break;
-        default: break;
-        }
+        CommitIndices[CommittedCount++] = k;
     }
 
     if (0 < CommittedCount)
     {
+        /* 在置为 INFLIGHT 与发布 SqTail 之前按批一次计账，彻底杜绝下溢并消除逐条跨核原子加 */
+        InterlockedAdd(&Queue->ActiveInflight, (LONG)CommittedCount);
+        LONG curTotal = InterlockedAdd(&Session->TotalActiveInflight, (LONG)CommittedCount);
+        FspRingTrackInflightPeak(Session, curTotal);
+
+        for (UINT32 c = 0; c < CommittedCount; c++)
+        {
+            UINT32 k = CommitIndices[c];
+            FSP_RING_INFLIGHT_ENTRY *Entry = PreparedEntries[k];
+            PIRP Irp = PreparedIrps[k];
+            UINT32 sqIdx = (Queue->LocalSqTail + c) & Session->SqMask;
+
+            Entry->Irp = Irp;
+            InterlockedExchange(&Entry->StateAndGen,
+                FSP_RING_MAKE_STATE_GEN(FSP_RING_ENTRY_INFLIGHT, Entry->Generation));
+            RtlCopyMemory(&Queue->SqEntries[sqIdx], &LocalSqes[k], sizeof(FSP_RING_SQE));
+            switch (LocalSqes[k].Kind)
+            {
+            case FspFsctlTransactReadKind: CommittedRead++; break;
+            case FspFsctlTransactWriteKind: CommittedWrite++; break;
+            case FspFsctlTransactQueryInformationKind: CommittedQInfo++; break;
+            case FspFsctlTransactFlushBuffersKind: CommittedFlush++; break;
+            case FspFsctlTransactSetInformationKind: CommittedSetInfo++; break;
+            case FspFsctlTransactQueryDirectoryKind: CommittedQDir++; break;
+            default: break;
+            }
+        }
+
         Queue->LocalSqTail += CommittedCount;
         WriteRelease(&Queue->PublishedSqTail, (LONG)Queue->LocalSqTail);
         WriteRelease(&Queue->Header->SqTail, (LONG)Queue->LocalSqTail);
@@ -1610,14 +1638,12 @@ BOOLEAN FspRingTryPostIrp(
             FspIopRequestContext(Request, FspIopRequestExtraContext) =
                 FspRingPackPreCopyTag(SlotKind, OwnerQ, SlotId);
             SlotKind = FSP_RING_SLOT_KIND_PRECOPIED;
-            InterlockedIncrement64(&Session->ZeroMdlWriteHits);
-            InterlockedIncrement64(&FsvolDeviceExtension->DiagZeroMdlWriteHits);
+            InterlockedIncrement64(&Session->Queues[OwnerQ].ZeroMdlWriteHits);
         }
         else
         {
             /* 槽位瞬时饱和：在当前客户端线程安全锁页后继续入 PendingCsq，绝不携带裸 UserBuffer 跨线程 */
-            InterlockedIncrement64(&Session->ZeroMdlWriteFallbacks);
-            InterlockedIncrement64(&FsvolDeviceExtension->DiagZeroMdlWriteFallbacks);
+            InterlockedIncrement64(&Session->Queues[0].ZeroMdlWriteFallbacks);
             NTSTATUS LockStatus = FspLockUserBuffer(Irp, WriteLen, IoReadAccess);
             if (!NT_SUCCESS(LockStatus))
             {
@@ -2038,6 +2064,18 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
             EnteredFs = TRUE;
         }
 
+        struct
+        {
+            FSP_RING_QUEUE *OwnerQueue;
+            FSP_RING_INFLIGHT_ENTRY *Entry;
+            PIRP Irp;
+            UINT32 CqeIdx;
+        } Claimed[FSP_RING_CQ_DRAIN_BATCH];
+        UINT32 ClaimedCount = 0;
+        UINT32 SameQueueClaimed = 0;
+        UINT32 CrossQueueClaimed = 0;
+
+        /* Pass 1：校验并原子夺权所有有效 CQE */
         for (UINT32 i = 0; i < BatchCount; i++)
         {
             const FSP_RING_CQE *LocalCqe = &LocalBatch[i];
@@ -2101,14 +2139,47 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                 continue;
             }
 
-            TotalProcessed++;
-            if (cqeQueue != Queue->QueueId)
-                InterlockedIncrement64(&Queue->CrossQueueCqeCompletions);
-
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
-            InterlockedDecrement(&OwnerQueue->ActiveInflight);
-            InterlockedDecrement(&Session->TotalActiveInflight);
+
+            Claimed[ClaimedCount].OwnerQueue = OwnerQueue;
+            Claimed[ClaimedCount].Entry = Entry;
+            Claimed[ClaimedCount].Irp = Irp;
+            Claimed[ClaimedCount].CqeIdx = i;
+            ClaimedCount++;
+            if (OwnerQueue == Queue)
+                SameQueueClaimed++;
+            else
+                CrossQueueClaimed++;
+        }
+
+        /* 在唤醒任何客户端线程前整批一次扣减在途计数并刷新并发提示，杜绝 QD=1 竞态误判且消除逐条跨核原子减 */
+        if (0 < ClaimedCount)
+        {
+            TotalProcessed += ClaimedCount;
+            if (0 < SameQueueClaimed)
+                InterlockedAdd(&Queue->ActiveInflight, -(LONG)SameQueueClaimed);
+            if (0 < CrossQueueClaimed)
+            {
+                InterlockedAdd64(&Queue->CrossQueueCqeCompletions, (LONG64)CrossQueueClaimed);
+                for (UINT32 c = 0; c < ClaimedCount; c++)
+                {
+                    if (Claimed[c].OwnerQueue != Queue)
+                        InterlockedDecrement(&Claimed[c].OwnerQueue->ActiveInflight);
+                }
+            }
+            LONG newTotal = InterlockedAdd(&Session->TotalActiveInflight, -(LONG)ClaimedCount);
+            FspRingUpdateHighConcurrencyHint(Session, ReadNoFence(&Session->PendingCount) + newTotal);
+        }
+
+        /* Pass 2：完成已夺权 IRP 并归还槽位 */
+        ULONG SameQueueCompletions = 0;
+        for (UINT32 c = 0; c < ClaimedCount; c++)
+        {
+            FSP_RING_QUEUE *OwnerQueue = Claimed[c].OwnerQueue;
+            FSP_RING_INFLIGHT_ENTRY *Entry = Claimed[c].Entry;
+            PIRP Irp = Claimed[c].Irp;
+            const FSP_RING_CQE *LocalCqe = &LocalBatch[Claimed[c].CqeIdx];
 
             if (0 != Irp)
             {
@@ -2121,37 +2192,40 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
                 }
                 else
                 {
+                    BOOLEAN OkKind = TRUE;
                     switch (Entry->ExpectedKind)
                     {
                     case FspFsctlTransactReadKind:
                         FspRingCompleteReadIrp(Session, Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     case FspFsctlTransactWriteKind:
                         FspRingCompleteWriteIrp(Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     case FspFsctlTransactQueryInformationKind:
                         FspRingCompleteQueryInfoIrp(Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     case FspFsctlTransactFlushBuffersKind:
                         FspRingCompleteFlushIrp(Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     case FspFsctlTransactSetInformationKind:
                         FspRingCompleteSetInfoIrp(Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     case FspFsctlTransactQueryDirectoryKind:
                         FspRingCompleteQueryDirIrp(Session, Queue, Irp, Entry, LocalCqe);
-                        InterlockedIncrement64(&OwnerQueue->RingCompletions);
                         break;
                     default:
+                        OkKind = FALSE;
                         InterlockedIncrement64(&Queue->InvalidCqeDropped);
                         Irp->IoStatus.Information = 0;
                         FspIopCompleteIrp(Irp, STATUS_INTERNAL_ERROR);
                         break;
+                    }
+                    if (OkKind)
+                    {
+                        if (OwnerQueue == Queue)
+                            SameQueueCompletions++;
+                        else
+                            InterlockedIncrement64(&OwnerQueue->RingCompletions);
                     }
                 }
                 IoSetTopLevelIrp(SavedTopLevelIrp);
@@ -2161,6 +2235,8 @@ static ULONG FspRingDrainCqOnce(FSP_RING_SESSION *Session, FSP_RING_QUEUE *Queue
             FspRingReleaseEntryAndSlot(Session, OwnerQueue, Entry);
             PreferredWakeQueue = (ReturnedSlotOwnerQ < Session->QueueCount) ? ReturnedSlotOwnerQ : OwnerQueue->QueueId;
         }
+        if (0 < SameQueueCompletions)
+            InterlockedAdd64(&Queue->RingCompletions, (LONG64)SameQueueCompletions);
 
         if (!MoreAvailable || 0 != ReadAcquire(&Session->Faulted))
             break;
@@ -2269,7 +2345,8 @@ static VOID FspRingCancelQueueIrps(
             PIRP Irp = Entry->Irp;
             Entry->Irp = 0;
             InterlockedDecrement(&Queue->ActiveInflight);
-            InterlockedDecrement(&Session->TotalActiveInflight);
+            LONG newTotal = InterlockedDecrement(&Session->TotalActiveInflight);
+            FspRingUpdateHighConcurrencyHint(Session, ReadNoFence(&Session->PendingCount) + newTotal);
 
             if (0 != Irp)
             {
@@ -2422,8 +2499,15 @@ static VOID FspRingDestroySession(
         }
 
         FspRingMirrorStats(Session);
+        FSP_RING_STATS FinalSnap;
+        FspRingSnapshotStats(Session, &FinalSnap);
+        if (0 < FinalSnap.ZeroMdlWriteHits)
+            InterlockedAdd64(&Ext->DiagZeroMdlWriteHits, (LONG64)FinalSnap.ZeroMdlWriteHits);
+        if (0 < FinalSnap.ZeroMdlWriteFallbacks)
+            InterlockedAdd64(&Ext->DiagZeroMdlWriteFallbacks, (LONG64)FinalSnap.ZeroMdlWriteFallbacks);
         if (0 != OutFinalStats)
-            FspRingSnapshotStats(Session, OutFinalStats);
+            RtlCopyMemory(OutFinalStats, &FinalSnap, sizeof(FinalSnap));
+        WriteRelease(&Ext->RingHighConcurrency, 0);
     }
 
     if (0 != Session->UserViewBase && 0 != Session->OwnerProcess)
@@ -3051,6 +3135,7 @@ static NTSTATUS FspRingIoctlAttach(
     }
     else
     {
+        WriteRelease(&Ext->RingHighConcurrency, 0);
         WritePointerRelease((PVOID volatile *)&Ext->RingSession, Session);
         Ext->RingAttaching = FALSE;
         AttachingReserved = FALSE;
@@ -3153,7 +3238,8 @@ static NTSTATUS FspRingDoorbellCore(
                     PIRP CancelIrp = Entry->Irp;
                     Entry->Irp = 0;
                     InterlockedDecrement(&Q->ActiveInflight);
-                    InterlockedDecrement(&Session->TotalActiveInflight);
+                    LONG newTotal = InterlockedDecrement(&Session->TotalActiveInflight);
+                    FspRingUpdateHighConcurrencyHint(Session, ReadNoFence(&Session->PendingCount) + newTotal);
                     if (0 != CancelIrp)
                     {
                         InterlockedIncrement64(&Q->RingCancelled);
@@ -3321,6 +3407,8 @@ static NTSTATUS FspRingDoorbellCore(
                 {
                     LONG pushIdx = InterlockedIncrement(&Session->IdleTop) - 1;
                     Session->IdleStack[pushIdx] = QueueId;
+                    if (ReadNoFence(&Session->PreferredPreCopyQueue) != (LONG)QueueId)
+                        WriteNoFence(&Session->PreferredPreCopyQueue, (LONG)QueueId);
                 }
                 else
                 {
@@ -3731,18 +3819,18 @@ static NTSTATUS FspRingIoctlVolDiagSnapshot(
     Snap->Size = (UINT32)sizeof(*Snap);
     FspIopGetLookasideStats(&Snap->RequestLookasideHits, &Snap->RequestLookasideMisses);
     FspFastIoGetLookasideStats(&Snap->FastIoLookasideHits, &Snap->FastIoLookasideMisses);
-    Snap->ConcurrentWriteHits =
-        (UINT64)InterlockedCompareExchange64(&Ext->DiagConcurrentWriteHits, 0, 0);
+    {
+        UINT64 CwHits = 0;
+        for (UINT32 i = 0; i < 8U; i++)
+            CwHits += (UINT64)ReadNoFence64(&Ext->DiagCpuSlots[i].ConcurrentWriteHits);
+        Snap->ConcurrentWriteHits = CwHits;
+    }
     Snap->ConcurrentWriteExclusiveFallbacks =
         (UINT64)InterlockedCompareExchange64(&Ext->DiagConcurrentWriteExclusiveFallbacks, 0, 0);
     Snap->StandbyEvicted =
         (UINT64)InterlockedCompareExchange64(&Ext->DiagStandbyEvicted, 0, 0);
     Snap->StandbySkipped =
         (UINT64)InterlockedCompareExchange64(&Ext->DiagStandbySkipped, 0, 0);
-    Snap->ZeroMdlWriteHits =
-        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteHits, 0, 0);
-    Snap->ZeroMdlWriteFallbacks =
-        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteFallbacks, 0, 0);
     Snap->InvalidatedFiles =
         (UINT64)InterlockedCompareExchange64(&Ext->DiagInvalidatedFiles, 0, 0);
     Snap->FsctlForwarded =
@@ -3753,6 +3841,12 @@ static NTSTATUS FspRingIoctlVolDiagSnapshot(
         &Snap->RingAttached,
         &Snap->RingKernelState,
         &Snap->RingStats);
+    Snap->ZeroMdlWriteHits =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteHits, 0, 0) +
+        Snap->RingStats.ZeroMdlWriteHits;
+    Snap->ZeroMdlWriteFallbacks =
+        (UINT64)InterlockedCompareExchange64(&Ext->DiagZeroMdlWriteFallbacks, 0, 0) +
+        Snap->RingStats.ZeroMdlWriteFallbacks;
     Snap->AsyncInflightPeak = Snap->RingStats.AsyncInflightPeak;
 
     Irp->IoStatus.Information = sizeof(*Snap);

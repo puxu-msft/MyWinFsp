@@ -28,6 +28,8 @@ static_assert(FSP_RING_DEFAULT_QUEUES == 4U, "DefaultQueues != 4");
 static_assert(FSP_RING_DEFAULT_PULL_BATCH == 8U, "DefaultPullBatch != 8");
 static_assert(FSP_RING_MAX_PULL_BATCH == 8U, "MaxPullBatch != 8");
 static_assert(FSP_RING_AUX_SLOT_SIZE == 69632U, "AuxSlotSize != 68KiB");
+static_assert(FSP_RING_ZERO_MDL_MAX_SIZE == 16384U, "ZeroMdlMaxSize != 16KiB");
+static_assert(FSP_RING_ZERO_MDL_MAX_SIZE <= FSP_RING_SMALL_SLOT_SIZE, "ZeroMdlMaxSize > SmallSlotSize");
 static_assert(sizeof(FSP_RING_QUEUE_HEADER) == 320, "Header size != 320");
 static_assert(alignof(FSP_RING_QUEUE_HEADER) == 64, "Header align != 64");
 static_assert(offsetof(FSP_RING_QUEUE_HEADER, Magic) == 0, "CL0 offset != 0");

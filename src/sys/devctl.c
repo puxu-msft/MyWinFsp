@@ -66,15 +66,22 @@ enum
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactLookaside;
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactBatchLookaside;
 static BOOLEAN FspFastIoBuffersInitialized = FALSE;
-static volatile LONG64 FspFastIoLookasideHits = 0;
-static volatile LONG64 FspFastIoLookasideMisses = 0;
+static volatile LONG64 FspFastIoSlowPathMisses = 0;
 
 VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
     if (0 != PHits)
-        *PHits = (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideHits, 0, 0);
+        *PHits = FspFastIoBuffersInitialized ?
+            ((UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactLookaside.L.TotalAllocates) +
+             (UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactBatchLookaside.L.TotalAllocates)) : 0ULL;
     if (0 != PMisses)
-        *PMisses = (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideMisses, 0, 0);
+    {
+        UINT64 LookasideMiss = FspFastIoBuffersInitialized ?
+            ((UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactLookaside.L.AllocateMisses) +
+             (UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactBatchLookaside.L.AllocateMisses)) : 0ULL;
+        *PMisses = LookasideMiss +
+            (UINT64)InterlockedCompareExchange64(&FspFastIoSlowPathMisses, 0, 0);
+    }
 }
 
 VOID FspFastIoBufferInitialize(VOID)
@@ -119,11 +126,10 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
             if (0 != Ptr)
             {
-                InterlockedIncrement64(&FspFastIoLookasideHits);
                 *PBufKind = FspFastIoBufSingle;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoLookasideMisses);
+            InterlockedIncrement64(&FspFastIoSlowPathMisses);
             return 0;
         }
         if (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN >= BufferSize)
@@ -131,16 +137,15 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
             if (0 != Ptr)
             {
-                InterlockedIncrement64(&FspFastIoLookasideHits);
                 *PBufKind = FspFastIoBufBatch;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoLookasideMisses);
+            InterlockedIncrement64(&FspFastIoSlowPathMisses);
             return 0;
         }
     }
 
-    InterlockedIncrement64(&FspFastIoLookasideMisses);
+    InterlockedIncrement64(&FspFastIoSlowPathMisses);
     *PBufKind = FspFastIoBufPool;
     return FspAllocNonPaged(BufferSize);
 }

@@ -1275,8 +1275,15 @@ typedef struct
     BOOLEAN RingStopped;
     BOOLEAN RingRundownNeedsReinit;
     UINT32 RingEpochSeq;
-    /* [长期有效] 卷级零开销诊断计数（供 FSP_IOCTL_VOL_DIAG_SNAPSHOT 只读导出） */
-    volatile LONG64 DiagConcurrentWriteHits;
+    /* [长期有效] 读多写少高并发状态提示（0=低并发/单发，1=高并发 Pending+Active>=2；仅状态跳变时写入，稳态 0 写零跨核乒乓） */
+    __declspec(align(64)) volatile LONG RingHighConcurrency;
+    /* FSP-Passthrough v1 卷级状态 */
+    struct _FSP_PASSTHROUGH_VOLUME *Passthrough;
+    /* [长期有效] 卷级诊断计数（与 RingSession / RingHighConcurrency 缓存行隔离，消除 False Sharing） */
+    __declspec(align(64)) struct
+    {
+        __declspec(align(64)) LONG64 ConcurrentWriteHits;
+    } DiagCpuSlots[8];
     volatile LONG64 DiagConcurrentWriteExclusiveFallbacks;
     volatile LONG64 DiagStandbyEvicted;
     volatile LONG64 DiagStandbySkipped;
@@ -1284,8 +1291,6 @@ typedef struct
     volatile LONG64 DiagZeroMdlWriteFallbacks;
     volatile LONG64 DiagInvalidatedFiles;
     volatile LONG64 DiagFsctlForwarded;
-    /* FSP-Passthrough v1 卷级状态 */
-    struct _FSP_PASSTHROUGH_VOLUME *Passthrough;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
 } FSP_FSVOL_DEVICE_EXTENSION;
 
@@ -1293,6 +1298,15 @@ typedef struct
 static inline BOOLEAN FspRingIsActive(FSP_FSVOL_DEVICE_EXTENSION *Ext)
 {
     return 0 != ReadPointerAcquire((PVOID volatile *)&Ext->RingSession);
+}
+static inline BOOLEAN FspRingShouldDeferWriteMdl(
+    FSP_FSVOL_DEVICE_EXTENSION *Ext,
+    ULONG WriteLength)
+{
+    return 0 < WriteLength &&
+        WriteLength <= FSP_RING_ZERO_MDL_MAX_SIZE &&
+        0 != ReadPointerAcquire((PVOID volatile *)&Ext->RingSession) &&
+        0 == ReadAcquire(&Ext->RingHighConcurrency);
 }
 BOOLEAN FspRingTryPostIrp(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,

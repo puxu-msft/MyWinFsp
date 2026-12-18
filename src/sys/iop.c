@@ -72,8 +72,7 @@ NTSTATUS FspIopDispatchComplete(PIRP Irp, FSP_FSCTL_TRANSACT_RSP *Response);
 
 static PAGED_LOOKASIDE_LIST FspIopRequestLookaside;
 static BOOLEAN FspIopRequestLookasideInitialized = FALSE;
-static volatile LONG64 FspIopRequestLookasideHits = 0;
-static volatile LONG64 FspIopRequestLookasideMisses = 0;
+static volatile LONG64 FspIopRequestSlowPathMisses = 0;
 
 VOID FspIopInitialize(VOID)
 {
@@ -101,9 +100,15 @@ VOID FspIopFinalize(VOID)
 VOID FspIopGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
     if (0 != PHits)
-        *PHits = (UINT64)InterlockedCompareExchange64(&FspIopRequestLookasideHits, 0, 0);
+        *PHits = FspIopRequestLookasideInitialized ?
+            (UINT64)ReadNoFence((volatile LONG *)&FspIopRequestLookaside.L.TotalAllocates) : 0ULL;
     if (0 != PMisses)
-        *PMisses = (UINT64)InterlockedCompareExchange64(&FspIopRequestLookasideMisses, 0, 0);
+    {
+        UINT64 LookasideMiss = FspIopRequestLookasideInitialized ?
+            (UINT64)ReadNoFence((volatile LONG *)&FspIopRequestLookaside.L.AllocateMisses) : 0ULL;
+        *PMisses = LookasideMiss +
+            (UINT64)InterlockedCompareExchange64(&FspIopRequestSlowPathMisses, 0, 0);
+    }
 }
 
 NTSTATUS FspIopCreateRequestFunnel(
@@ -131,17 +136,16 @@ NTSTATUS FspIopCreateRequestFunnel(
         if (0 != RequestHeader)
         {
             FromLookaside = TRUE;
-            InterlockedIncrement64(&FspIopRequestLookasideHits);
         }
         else
         {
-            InterlockedIncrement64(&FspIopRequestLookasideMisses);
+            InterlockedIncrement64(&FspIopRequestSlowPathMisses);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     else if (FlagOn(Flags, FspIopCreateRequestMustSucceedFlag))
     {
-        InterlockedIncrement64(&FspIopRequestLookasideMisses);
+        InterlockedIncrement64(&FspIopRequestSlowPathMisses);
         RequestHeader = FspAllocatePoolMustSucceed(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
@@ -157,7 +161,7 @@ NTSTATUS FspIopCreateRequestFunnel(
     }
     else
     {
-        InterlockedIncrement64(&FspIopRequestLookasideMisses);
+        InterlockedIncrement64(&FspIopRequestSlowPathMisses);
         RequestHeader = ExAllocatePoolWithTag(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
