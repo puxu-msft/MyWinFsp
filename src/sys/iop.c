@@ -70,12 +70,19 @@ NTSTATUS FspIopDispatchComplete(PIRP Irp, FSP_FSCTL_TRANSACT_RSP *Response);
 #define FSP_IOP_REQUEST_FIXED_SIZE      \
     (sizeof(FSP_FSCTL_TRANSACT_REQ_HEADER) + sizeof(FSP_FSCTL_TRANSACT_REQ) + REQ_HEADER_ALIGN_OVERHEAD)
 
+typedef __declspec(align(64)) struct _FSP_IOP_LOOKASIDE_CPU_SLOT
+{
+    volatile LONG64 Hits;
+    volatile LONG64 Misses;
+} FSP_IOP_LOOKASIDE_CPU_SLOT;
+
 static PAGED_LOOKASIDE_LIST FspIopRequestLookaside;
 static BOOLEAN FspIopRequestLookasideInitialized = FALSE;
-static volatile LONG64 FspIopRequestSlowPathMisses = 0;
+static FSP_IOP_LOOKASIDE_CPU_SLOT FspIopLookasideSlots[8];
 
 VOID FspIopInitialize(VOID)
 {
+    RtlZeroMemory(FspIopLookasideSlots, sizeof(FspIopLookasideSlots));
     ExInitializePagedLookasideList(
         &FspIopRequestLookaside,
         0, 0,
@@ -99,16 +106,17 @@ VOID FspIopFinalize(VOID)
 
 VOID FspIopGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
-    if (0 != PHits)
-        *PHits = FspIopRequestLookasideInitialized ?
-            (UINT64)ReadNoFence((volatile LONG *)&FspIopRequestLookaside.L.TotalAllocates) : 0ULL;
-    if (0 != PMisses)
+    UINT64 Hits = 0;
+    UINT64 Misses = 0;
+    for (UINT32 i = 0; i < 8U; i++)
     {
-        UINT64 LookasideMiss = FspIopRequestLookasideInitialized ?
-            (UINT64)ReadNoFence((volatile LONG *)&FspIopRequestLookaside.L.AllocateMisses) : 0ULL;
-        *PMisses = LookasideMiss +
-            (UINT64)InterlockedCompareExchange64(&FspIopRequestSlowPathMisses, 0, 0);
+        Hits += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].Hits, 0, 0);
+        Misses += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].Misses, 0, 0);
     }
+    if (0 != PHits)
+        *PHits = Hits;
+    if (0 != PMisses)
+        *PMisses = Misses;
 }
 
 NTSTATUS FspIopCreateRequestFunnel(
@@ -130,22 +138,24 @@ NTSTATUS FspIopCreateRequestFunnel(
     if (FSP_FSCTL_TRANSACT_REQ_SIZEMAX < sizeof *Request + ExtraSize)
         return STATUS_INVALID_PARAMETER;
 
+    ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
     if (0 == FileName && 0 == ExtraSize && 0 == Flags && FspIopRequestLookasideInitialized)
     {
         RequestHeader = ExAllocateFromPagedLookasideList(&FspIopRequestLookaside);
         if (0 != RequestHeader)
         {
             FromLookaside = TRUE;
+            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Hits);
         }
         else
         {
-            InterlockedIncrement64(&FspIopRequestSlowPathMisses);
+            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     else if (FlagOn(Flags, FspIopCreateRequestMustSucceedFlag))
     {
-        InterlockedIncrement64(&FspIopRequestSlowPathMisses);
+        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
         RequestHeader = FspAllocatePoolMustSucceed(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
@@ -161,7 +171,7 @@ NTSTATUS FspIopCreateRequestFunnel(
     }
     else
     {
-        InterlockedIncrement64(&FspIopRequestSlowPathMisses);
+        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
         RequestHeader = ExAllocatePoolWithTag(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,

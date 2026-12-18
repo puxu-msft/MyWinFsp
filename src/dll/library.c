@@ -47,6 +47,7 @@ BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, PVOID Reserved)
         fsp_fuse_finalize(Dynamic);
         FspServiceFinalize(Dynamic);
         FspFileSystemFinalize(Dynamic);
+        FspRingFinalize(Dynamic);
         FspEventLogFinalize(Dynamic);
         FspPosixFinalize(Dynamic);
         FspWksidFinalize(Dynamic);

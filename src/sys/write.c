@@ -478,24 +478,35 @@ static NTSTATUS FspFsvolWriteNonCached(
          0 != ReadPointerAcquire((PVOID volatile *)&FileNode->NonPaged->PassthroughMap));
 
     /*
-     * [长期有效] FSP-Ring v2 免 MDL 安全直拷前置判断：
-     * 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、未挂载 FSP-Passthrough Extent 映射、
-     * Ring 活跃且满足小块低并发物理门控（WriteLength <= FSP_RING_ZERO_MDL_MAX_SIZE 且 RingHighConcurrency == 0）时，
-     * 延迟 FspLockUserBuffer；超过 16 KiB（含 64 KiB / 1 MiB）或高并发写直接前置锁页，由多核服务端并行拷贝至本核 L2 热槽；
-     * 若挂载了 PassthroughMap 亦直接前置锁页供下层直通 IRP 零拷贝复用 Irp->MdlAddress；
-     * 若任何分支需要跨线程重投递（WorkItem / Oplock 异步等待）、并发命中新挂 PassthroughMap
-     * 或退回经典 IOQ，必须先释放 FileNode 锁并在当前客户端线程 PASSIVE_LEVEL 执行 FspLockUserBuffer，
-     * 绝不在非原进程解引用裸 UserBuffer，也不持 FCB 锁触发 MmProbeAndLockPages。
+     * [长期有效] FSP-Ring v2 免 MDL 安全直拷前置阶段（严格在获取任何 FCB 锁之前、客户端线程 PASSIVE_LEVEL 执行）：
+     * - 仅当 UserMode 客户端线程 PASSIVE_LEVEL、非分页写、Irp->MdlAddress==0、未挂载 PassthroughMap 且满足
+     *   小块低并发门控（WriteLength <= FSP_RING_ZERO_MDL_MAX_SIZE 且 RingInFlightAll < 2）时尝试直接预拷入槽；
+     * - 若预拷成功：数据已脱离客户地址空间并持有 PreCopySession 强引用，无需 FspLockUserBuffer；
+     * - 若预拷跳过（>16 KiB / 高并发 / 槽满 / Ring 未活跃）：立刻在无 FCB 锁下走 FspLockUserBuffer；
+     * - 后续任何路径如需跨线程重投递、Oplock 异步、新挂 PassthroughMap 或撞上并发 DETACH 退回经典 IOQ，
+     *   一律先释放 FCB 锁、归还预拷槽并释放 PreCopySession，再在无 FCB 锁客户端线程 PASSIVE_LEVEL 补锁 MDL，
+     *   数学上彻底杜绝任何持 FCB 锁调用 MmProbeAndLockPages（严守 M-01 锁序）。
      */
-    BOOLEAN DeferredMdlLock =
-        0 == Irp->MdlAddress &&
+    PVOID PreCopySession = 0;
+    PVOID PreCopyTag = 0;
+    if (0 == Irp->MdlAddress &&
         UserMode == Irp->RequestorMode &&
         !PagingIo &&
         !HasPassthroughMap &&
         PASSIVE_LEVEL == KeGetCurrentIrql() &&
-        FspRingShouldDeferWriteMdl(FsvolDeviceExtension, WriteLength);
+        FspRingShouldDeferWriteMdl(FsvolDeviceExtension, WriteLength))
+    {
+        NTSTATUS PreCopyStatus = STATUS_SUCCESS;
+        if (!FspRingTryPreCopyWrite(
+            FsvolDeviceExtension, Irp, WriteLength,
+            &PreCopySession, &PreCopyTag, &PreCopyStatus))
+        {
+            if (!NT_SUCCESS(PreCopyStatus))
+                return PreCopyStatus;
+        }
+    }
 
-    if (!DeferredMdlLock)
+    if (0 == PreCopySession)
     {
         /* probe and lock the user buffer */
         Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
@@ -511,6 +522,7 @@ static NTSTATUS FspFsvolWriteNonCached(
     BOOLEAN PassthroughSharedOk = HasPassthroughMap && !DisableConcurrentWrite;
     BOOLEAN SharedLock = FALSE;
     BOOLEAN SharedAllowsFallback = FALSE;
+    BOOLEAN StatsAccounted = FALSE;
 
     /*
      * 安全的非缓存并发覆盖写：当卷/单文件策略开启并发非缓存覆盖写或文件启用 FSP-Passthrough
@@ -531,8 +543,11 @@ static NTSTATUS FspFsvolWriteNonCached(
             FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, CanWait);
         if (!Success)
         {
-            if (DeferredMdlLock)
+            if (0 != PreCopySession)
             {
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+                PreCopySession = 0;
+                PreCopyTag = 0;
                 Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
                 if (!NT_SUCCESS(Result))
                     return Result;
@@ -562,9 +577,7 @@ static NTSTATUS FspFsvolWriteNonCached(
             if (CanConcurrentWrite)
             {
                 ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
-                WriteNoFence64(
-                    &FsvolDeviceExtension->DiagCpuSlots[CpuSlot].ConcurrentWriteHits,
-                    ReadNoFence64(&FsvolDeviceExtension->DiagCpuSlots[CpuSlot].ConcurrentWriteHits) + 1LL);
+                InterlockedIncrement64(&FsvolDeviceExtension->DiagCpuSlots[CpuSlot].ConcurrentWriteHits);
             }
         }
         else
@@ -587,8 +600,11 @@ acquire_exclusive:
             FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, CanWait);
         if (!Success)
         {
-            if (DeferredMdlLock)
+            if (0 != PreCopySession)
             {
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+                PreCopySession = 0;
+                PreCopyTag = 0;
                 Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
                 if (!NT_SUCCESS(Result))
                     return Result;
@@ -601,20 +617,24 @@ acquire_exclusive:
     if (!PagingIo && FlagOn(ReadAcquire(&FileNode->FilePolicy), FSP_FILE_POLICY_IMMUTABLE_DATA))
     {
         FspFileNodeRelease(FileNode, Full);
+        if (0 != PreCopySession)
+            FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
 
     /* perform oplock check */
     if (!PagingIo)
     {
-        if (DeferredMdlLock && FsRtlCurrentOplock(FspFileNodeAddrOfOplock(FileNode)))
+        if (0 != PreCopySession && FsRtlCurrentOplock(FspFileNodeAddrOfOplock(FileNode)))
         {
-            /* 存在活跃 Oplock 可能异步挂起 IRP 并在非客户端线程续跑：先释放 FCB 锁再在客户端线程锁页 */
+            /* 存在活跃 Oplock 可能异步挂起 IRP 并在非客户端线程续跑：先释放 FCB 锁并退槽再锁页 */
             FspFileNodeRelease(FileNode, Full);
+            FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+            PreCopySession = 0;
+            PreCopyTag = 0;
             Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
             if (!NT_SUCCESS(Result))
                 return Result;
-            DeferredMdlLock = FALSE;
             SharedLock = FALSE;
             goto acquire_exclusive;
         }
@@ -623,10 +643,15 @@ acquire_exclusive:
             FileNode, FspFileNodeAcquireFull, FspFsvolWriteNonCached,
             Irp);
         if (STATUS_PENDING == Result)
+        {
+            ASSERT(0 == PreCopySession);
             return Result;
+        }
         if (!NT_SUCCESS(Result))
         {
             FspFileNodeRelease(FileNode, Full);
+            if (0 != PreCopySession)
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
             return Result;
         }
     }
@@ -635,6 +660,8 @@ acquire_exclusive:
     if (!PagingIo && !FsRtlCheckLockForWriteAccess(&FileNode->FileLock, Irp))
     {
         FspFileNodeRelease(FileNode, Full);
+        if (0 != PreCopySession)
+            FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
         return STATUS_FILE_LOCK_CONFLICT;
     }
 
@@ -654,8 +681,11 @@ acquire_exclusive:
         if (!CanWait)
         {
             FspFileNodeRelease(FileNode, Full);
-            if (DeferredMdlLock)
+            if (0 != PreCopySession)
             {
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+                PreCopySession = 0;
+                PreCopyTag = 0;
                 Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
                 if (!NT_SUCCESS(Result))
                     return Result;
@@ -696,6 +726,8 @@ acquire_exclusive:
         if (!NT_SUCCESS(Result))
         {
             FspFileNodeRelease(FileNode, Full);
+            if (0 != PreCopySession)
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
             return Result;
         }
     }
@@ -705,16 +737,18 @@ acquire_exclusive:
         0 == FileObject->SectionObjectPointer->DataSectionObject &&
         0 == FileObject->SectionObjectPointer->SharedCacheMap)
     {
-        if (DeferredMdlLock &&
+        if (0 != PreCopySession &&
             0 != FileNode->NonPaged &&
             0 != ReadPointerAcquire((PVOID volatile *)&FileNode->NonPaged->PassthroughMap))
         {
-            /* 并发 SET_EXTENTS 刚挂载了 PassthroughMap：释放 FCB 锁在客户端线程补锁 MDL 后重试 */
+            /* 并发 SET_EXTENTS 刚挂载了 PassthroughMap：释放 FCB 锁并退槽，再在客户端线程补锁 MDL 重试 */
             FspFileNodeRelease(FileNode, Full);
+            FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+            PreCopySession = 0;
+            PreCopyTag = 0;
             Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
             if (!NT_SUCCESS(Result))
                 return Result;
-            DeferredMdlLock = FALSE;
             HasPassthroughMap = TRUE;
             SharedLock = FALSE;
             goto acquire_exclusive;
@@ -722,7 +756,10 @@ acquire_exclusive:
 
         if (FspPassthroughTryDirectWrite(
             FsvolDeviceObject, FileNode, FileObject, Irp, WriteOffset, WriteLength, &Result))
+        {
+            ASSERT(0 == PreCopySession);
             return Result;
+        }
 
         if (SharedLock && !SharedAllowsFallback)
         {
@@ -740,6 +777,8 @@ acquire_exclusive:
         if (!NT_SUCCESS(Result))
         {
             FspFileNodeRelease(FileNode, Full);
+            if (0 != PreCopySession)
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
             return Result;
         }
     }
@@ -764,22 +803,49 @@ acquire_exclusive:
 
     FspFileNodeSetOwner(FileNode, Full, Request);
     FspIopRequestContext(Request, RequestIrp) =
-        (PVOID)((UINT_PTR)Irp |
-            (SharedLock ? FSP_WRITE_CONTEXT_SHARED_FLAG : 0) |
-            (DeferredMdlLock ? FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG : 0));
+        (PVOID)((UINT_PTR)Irp | (SharedLock ? FSP_WRITE_CONTEXT_SHARED_FLAG : 0));
 
-    FSP_STATISTICS *Statistics = FspFsvolDeviceStatistics(FsvolDeviceObject);
-    if (PagingIo)
+    if (!StatsAccounted)
     {
-        FspStatisticsInc(Statistics, Base.UserFileWrites);
-        FspStatisticsAdd(Statistics, Base.UserFileWriteBytes, WriteLength);
-        FspStatisticsInc(Statistics, Base.UserDiskWrites);
+        FSP_STATISTICS *Statistics = FspFsvolDeviceStatistics(FsvolDeviceObject);
+        if (PagingIo)
+        {
+            FspStatisticsInc(Statistics, Base.UserFileWrites);
+            FspStatisticsAdd(Statistics, Base.UserFileWriteBytes, WriteLength);
+            FspStatisticsInc(Statistics, Base.UserDiskWrites);
+        }
+        else
+        {
+            FspStatisticsInc(Statistics, Specific.NonCachedWrites);
+            FspStatisticsAdd(Statistics, Specific.NonCachedWriteBytes, WriteLength);
+            FspStatisticsInc(Statistics, Specific.NonCachedDiskWrites);
+        }
+        StatsAccounted = TRUE;
     }
-    else
+
+    if (0 != PreCopySession)
     {
-        FspStatisticsInc(Statistics, Specific.NonCachedWrites);
-        FspStatisticsAdd(Statistics, Specific.NonCachedWriteBytes, WriteLength);
-        FspStatisticsInc(Statistics, Specific.NonCachedDiskWrites);
+        NTSTATUS PostResult = STATUS_PENDING;
+        FspIopRequestContext(Request, FspIopRequestExtraContext) = PreCopyTag;
+        if (FspRingTryPostPreCopiedWriteIrp(
+            FsvolDeviceExtension, Irp, PreCopySession, &PostResult))
+            return PostResult;
+
+        /* 极罕见竞态（预拷后至投递前遭遇并发 DETACH / 会话故障）：
+         * 必须先清零 RequestFini、释放 FCB 锁并退还预拷槽，再在无 FCB 锁下补锁 MDL 重走标准路径（严守 M-01）。 */
+        FspIopRequestContext(Request, FspIopRequestExtraContext) = 0;
+        FspIopResetRequest(Request, 0);
+        FspFileNodeReleaseOwner(FileNode, Full, Request);
+        FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+        PreCopySession = 0;
+        PreCopyTag = 0;
+
+        Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+        if (!NT_SUCCESS(Result))
+            return Result;
+
+        SharedLock = FALSE;
+        goto acquire_exclusive;
     }
 
     return FSP_STATUS_IOQ_POST;
@@ -952,7 +1018,7 @@ static VOID FspFsvolWriteNonCachedRequestFini(FSP_FSCTL_TRANSACT_REQ *Request, P
 {
     PAGED_CODE();
 
-    PIRP Irp = (PIRP)((UINT_PTR)Context[RequestIrp] & ~FSP_WRITE_CONTEXT_FLAGS_MASK);
+    PIRP Irp = (PIRP)((UINT_PTR)Context[RequestIrp] & ~FSP_WRITE_CONTEXT_SHARED_FLAG);
 
     if ((UINT_PTR)Context[RequestCookie] & 1)
     {

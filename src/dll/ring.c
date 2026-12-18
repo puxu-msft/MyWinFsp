@@ -22,14 +22,26 @@ static BOOL CALLBACK FspRingInitSqeTls(PINIT_ONCE InitOnce, PVOID Parameter, PVO
     (VOID)InitOnce;
     (VOID)Parameter;
     (VOID)Context;
-    g_FspRingSqeTlsIndex = TlsAlloc();
+    InterlockedExchange((volatile LONG *)&g_FspRingSqeTlsIndex, (LONG)TlsAlloc());
     return TRUE;
 }
 
 static inline DWORD FspRingGetSqeTlsIndex(VOID)
 {
     InitOnceExecuteOnce(&g_FspRingSqeTlsOnce, FspRingInitSqeTls, 0, 0);
-    return g_FspRingSqeTlsIndex;
+    return (DWORD)ReadAcquire((volatile LONG *)&g_FspRingSqeTlsIndex);
+}
+
+VOID FspRingFinalize(BOOLEAN Dynamic)
+{
+    if (Dynamic)
+    {
+        DWORD TlsIdx = (DWORD)InterlockedExchange(
+            (volatile LONG *)&g_FspRingSqeTlsIndex,
+            (LONG)TLS_OUT_OF_INDEXES);
+        if (TLS_OUT_OF_INDEXES != TlsIdx)
+            TlsFree(TlsIdx);
+    }
 }
 
 typedef __declspec(align(64)) struct _FSP_RING_USER_QUEUE
@@ -69,6 +81,7 @@ struct _FSP_RING_CLIENT
     const FSP_RING_STATS *SharedStats;
     BOOLEAN NeedGuard;
     BOOLEAN Attached;
+    BOOLEAN AsyncMode;
 
     FSP_RING_ASYNC_HANDLER AsyncHandler;
     PVOID AsyncHandlerContext;
@@ -644,7 +657,7 @@ static DWORD WINAPI FspRingUserPumpThread(PVOID Param)
 {
     FSP_RING_USER_QUEUE *Queue = (FSP_RING_USER_QUEUE *)Param;
     FSP_RING_CLIENT *Client = Queue->Client;
-    const BOOLEAN AsyncMode = (0 != Client->AsyncHandler);
+    const BOOLEAN AsyncMode = Client->AsyncMode;
     const DWORD SqeTlsIdx = FspRingGetSqeTlsIndex();
 
     InterlockedExchange(&Queue->Header->UserState, FSP_RING_USER_RUNNING);
@@ -876,6 +889,7 @@ FSP_API NTSTATUS FspRingClientCreate(
         Client->FaultInjectBadCqe = (LONG)Config->FaultInjectBadCqe;
         Client->AsyncHandler = Config->AsyncHandler;
         Client->AsyncHandlerContext = Config->AsyncHandlerContext;
+        Client->AsyncMode = (0 != Config->AsyncHandler);
     }
 
     DWORD Bytes = 0;
@@ -987,18 +1001,30 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
         InterlockedExchange(&Client->StopRequested, 1);
     }
 
+    BOOLEAN AllExited = TRUE;
     if (0 != Client->Queues)
     {
         for (UINT32 q = 0; q < Client->QueueCount; q++)
         {
             if (0 != Client->Queues[q].PumpThread)
             {
-                WaitForSingleObject(Client->Queues[q].PumpThread, 15000);
-                CloseHandle(Client->Queues[q].PumpThread);
-                Client->Queues[q].PumpThread = 0;
+                DWORD WaitRes = WaitForSingleObject(Client->Queues[q].PumpThread, 15000);
+                if (WAIT_OBJECT_0 == WaitRes)
+                {
+                    CloseHandle(Client->Queues[q].PumpThread);
+                    Client->Queues[q].PumpThread = 0;
+                }
+                else
+                {
+                    AllExited = FALSE;
+                }
             }
         }
     }
+
+    /* 严禁在泵线程尚未退出时解映射共享视图（防用户态 UAF 崩溃）：保留映射与线程句柄并明确报错 */
+    if (!AllExited)
+        return STATUS_TIMEOUT;
 
     NTSTATUS Status = STATUS_SUCCESS;
     if (Client->Attached)
@@ -1048,10 +1074,19 @@ FSP_API VOID FspRingClientDelete(FSP_RING_CLIENT *Client)
     }
 
     if (Client->Attached || HasPump)
-        (VOID)FspRingClientStop(Client, 0);
+    {
+        NTSTATUS StopSt = FspRingClientStop(Client, 0);
+        if (!NT_SUCCESS(StopSt))
+            return;
+    }
 
     if (0 != Client->Queues)
     {
+        for (UINT32 q = 0; q < Client->QueueCount; q++)
+        {
+            if (0 != Client->Queues[q].PumpThread)
+                return;
+        }
         MemFree(Client->QueuesRaw);
         Client->QueuesRaw = 0;
         Client->Queues = 0;
@@ -1094,6 +1129,9 @@ FSP_API NTSTATUS FspRingSubmitCqesAsync(
 {
     if (0 == Client || !Client->Attached || 0 == Cqes || 0 == Count || CqeQueueId >= Client->QueueCount)
         return STATUS_INVALID_PARAMETER;
+    /* 同步模式泵线程无锁写 CQ：拒绝外部异步提交以防并发写 CQ 游标竞争 */
+    if (!Client->AsyncMode)
+        return STATUS_INVALID_DEVICE_STATE;
 
     FSP_RING_USER_QUEUE *Queue = &Client->Queues[CqeQueueId];
 
@@ -1149,7 +1187,7 @@ FSP_API BOOLEAN FspRingGetCurrentSqeInfo(FSP_RING_SQE_INFO *OutInfo)
     if (0 == OutInfo)
         return FALSE;
 
-    DWORD TlsIdx = g_FspRingSqeTlsIndex;
+    DWORD TlsIdx = (DWORD)ReadAcquire((volatile LONG *)&g_FspRingSqeTlsIndex);
     if (TLS_OUT_OF_INDEXES == TlsIdx)
         return FALSE;
 

@@ -63,31 +63,37 @@ enum
 
 #define FSP_FASTIO_SYSTEM_BUFFER_MAX    (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN * 4U)
 
+typedef __declspec(align(64)) struct _FSP_FASTIO_LOOKASIDE_CPU_SLOT
+{
+    volatile LONG64 Hits;
+    volatile LONG64 Misses;
+} FSP_FASTIO_LOOKASIDE_CPU_SLOT;
+
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactLookaside;
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactBatchLookaside;
 static BOOLEAN FspFastIoBuffersInitialized = FALSE;
-static volatile LONG64 FspFastIoSlowPathMisses = 0;
+static FSP_FASTIO_LOOKASIDE_CPU_SLOT FspFastIoLookasideSlots[8];
 
 VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
-    if (0 != PHits)
-        *PHits = FspFastIoBuffersInitialized ?
-            ((UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactLookaside.L.TotalAllocates) +
-             (UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactBatchLookaside.L.TotalAllocates)) : 0ULL;
-    if (0 != PMisses)
+    UINT64 Hits = 0;
+    UINT64 Misses = 0;
+    for (UINT32 i = 0; i < 8U; i++)
     {
-        UINT64 LookasideMiss = FspFastIoBuffersInitialized ?
-            ((UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactLookaside.L.AllocateMisses) +
-             (UINT64)ReadNoFence((volatile LONG *)&FspFastIoTransactBatchLookaside.L.AllocateMisses)) : 0ULL;
-        *PMisses = LookasideMiss +
-            (UINT64)InterlockedCompareExchange64(&FspFastIoSlowPathMisses, 0, 0);
+        Hits += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].Hits, 0, 0);
+        Misses += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].Misses, 0, 0);
     }
+    if (0 != PHits)
+        *PHits = Hits;
+    if (0 != PMisses)
+        *PMisses = Misses;
 }
 
 VOID FspFastIoBufferInitialize(VOID)
 {
     ULONG LookasideFlags = FspIsNtDdiVersionAvailable(NTDDI_WIN8) ? POOL_NX_ALLOCATION : 0;
 
+    RtlZeroMemory(FspFastIoLookasideSlots, sizeof(FspFastIoLookasideSlots));
     ExInitializeNPagedLookasideList(
         &FspFastIoTransactLookaside,
         0, 0,
@@ -119,6 +125,7 @@ VOID FspFastIoBufferFinalize(VOID)
 
 static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind)
 {
+    ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
     if (FspFastIoBuffersInitialized)
     {
         if (FSP_FSCTL_TRANSACT_RSP_SIZEMAX >= BufferSize)
@@ -126,10 +133,11 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
             if (0 != Ptr)
             {
+                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Hits);
                 *PBufKind = FspFastIoBufSingle;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoSlowPathMisses);
+            InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
             return 0;
         }
         if (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN >= BufferSize)
@@ -137,15 +145,16 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
             if (0 != Ptr)
             {
+                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Hits);
                 *PBufKind = FspFastIoBufBatch;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoSlowPathMisses);
+            InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
             return 0;
         }
     }
 
-    InterlockedIncrement64(&FspFastIoSlowPathMisses);
+    InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
     *PBufKind = FspFastIoBufPool;
     return FspAllocNonPaged(BufferSize);
 }

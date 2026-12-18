@@ -1577,24 +1577,24 @@ static NTSTATUS Write(FSP_FILE_SYSTEM *FileSystem,
     {
         MEMFS *Memfs = (MEMFS *)FileSystem->UserContext;
         FSP_RING_SQE_INFO SqeInfo;
-        if (Memfs->RingEnabled && FspRingGetCurrentSqeInfo(&SqeInfo))
+        if (Memfs->RingEnabled && FspRingGetCurrentSqeInfo(&SqeInfo) &&
+            SqeInfo.QueueId < FSP_RING_MAX_QUEUES)
         {
-            /* 每队列独立 64 B 槽由本队列泵线程独占写入，零 Interlocked 跨核乒乓；PID/优先级仅变化时写 */
-            MEMFS_SQE_AUDIT_SLOT *Slot =
-                &Memfs->SqeAuditSlots[SqeInfo.QueueId & (FSP_RING_MAX_QUEUES - 1U)];
+            /* 每队列独立 64 B 槽使用 64 位原子增（单核 L1 独占零跨核乒乓、防撕裂）；PID/优先级仅变化时写 */
+            MEMFS_SQE_AUDIT_SLOT *Slot = &Memfs->SqeAuditSlots[SqeInfo.QueueId];
             if (0 != (SqeInfo.Flags & FSP_RING_SQE_FLAG_WRITE_THROUGH))
-                Slot->WriteThroughSeen++;
+                InterlockedIncrement64(&Slot->WriteThroughSeen);
             if (0 != SqeInfo.CallerPid)
             {
-                Slot->CallerPidNonZero++;
+                InterlockedIncrement64(&Slot->CallerPidNonZero);
                 if (0 == (SqeInfo.Flags & FSP_RING_SQE_FLAG_PAGING_IO) &&
-                    Memfs->SqeLastCallerPid != (LONG64)SqeInfo.CallerPid)
+                    ReadNoFence64(&Memfs->SqeLastCallerPid) != (LONG64)SqeInfo.CallerPid)
                     InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)SqeInfo.CallerPid);
             }
             if (0 != SqeInfo.IoPriorityHint)
             {
-                Slot->PrioritySeen++;
-                if (Memfs->SqeLastPriorityHint != (LONG)SqeInfo.IoPriorityHint)
+                InterlockedIncrement64(&Slot->PrioritySeen);
+                if (ReadNoFence(&Memfs->SqeLastPriorityHint) != (LONG)SqeInfo.IoPriorityHint)
                     InterlockedExchange(&Memfs->SqeLastPriorityHint, (LONG)SqeInfo.IoPriorityHint);
             }
         }
@@ -2493,9 +2493,9 @@ static NTSTATUS Control(FSP_FILE_SYSTEM *FileSystem,
         memset(&Audit, 0, sizeof(Audit));
         for (UINT32 q = 0; q < FSP_RING_MAX_QUEUES; q++)
         {
-            Audit.WriteThroughSeen += (UINT64)Memfs->SqeAuditSlots[q].WriteThroughSeen;
-            Audit.PrioritySeen += (UINT64)Memfs->SqeAuditSlots[q].PrioritySeen;
-            Audit.CallerPidNonZero += (UINT64)Memfs->SqeAuditSlots[q].CallerPidNonZero;
+            Audit.WriteThroughSeen += (UINT64)InterlockedCompareExchange64(&Memfs->SqeAuditSlots[q].WriteThroughSeen, 0, 0);
+            Audit.PrioritySeen += (UINT64)InterlockedCompareExchange64(&Memfs->SqeAuditSlots[q].PrioritySeen, 0, 0);
+            Audit.CallerPidNonZero += (UINT64)InterlockedCompareExchange64(&Memfs->SqeAuditSlots[q].CallerPidNonZero, 0, 0);
         }
         Audit.LastCallerPid = (UINT64)InterlockedCompareExchange64(&Memfs->SqeLastCallerPid, 0, 0);
         Audit.AsyncDispatchedCount = (UINT64)InterlockedCompareExchange64(&Memfs->AsyncDispatchedCount, 0, 0);
@@ -3147,21 +3147,23 @@ static BOOLEAN MemfsRingAsyncHandler(
     if (0 == Ctx->FileContext)
         return FALSE;
 
-    MEMFS_SQE_AUDIT_SLOT *Slot =
-        &Memfs->SqeAuditSlots[Ctx->QueueId & (FSP_RING_MAX_QUEUES - 1U)];
-    if (0 != (Sqe->Flags & FSP_RING_SQE_FLAG_WRITE_THROUGH))
-        Slot->WriteThroughSeen++;
-    if (0 != Sqe->CallerPid)
+    if (Ctx->QueueId < FSP_RING_MAX_QUEUES)
     {
-        Slot->CallerPidNonZero++;
-        if (Memfs->SqeLastCallerPid != (LONG64)Sqe->CallerPid)
-            InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)Sqe->CallerPid);
-    }
-    if (0 != Sqe->IoPriorityHint)
-    {
-        Slot->PrioritySeen++;
-        if (Memfs->SqeLastPriorityHint != (LONG)Sqe->IoPriorityHint)
-            InterlockedExchange(&Memfs->SqeLastPriorityHint, (LONG)Sqe->IoPriorityHint);
+        MEMFS_SQE_AUDIT_SLOT *Slot = &Memfs->SqeAuditSlots[Ctx->QueueId];
+        if (0 != (Sqe->Flags & FSP_RING_SQE_FLAG_WRITE_THROUGH))
+            InterlockedIncrement64(&Slot->WriteThroughSeen);
+        if (0 != Sqe->CallerPid)
+        {
+            InterlockedIncrement64(&Slot->CallerPidNonZero);
+            if (ReadNoFence64(&Memfs->SqeLastCallerPid) != (LONG64)Sqe->CallerPid)
+                InterlockedExchange64(&Memfs->SqeLastCallerPid, (LONG64)Sqe->CallerPid);
+        }
+        if (0 != Sqe->IoPriorityHint)
+        {
+            InterlockedIncrement64(&Slot->PrioritySeen);
+            if (ReadNoFence(&Memfs->SqeLastPriorityHint) != (LONG)Sqe->IoPriorityHint)
+                InterlockedExchange(&Memfs->SqeLastPriorityHint, (LONG)Sqe->IoPriorityHint);
+        }
     }
 
     MEMFS_RING_ASYNC_WORK *Work = (MEMFS_RING_ASYNC_WORK *)malloc(sizeof(*Work));

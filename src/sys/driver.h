@@ -784,9 +784,7 @@ VOID FspSiloFinalize(VOID);
 VOID FspSiloEnumerate(FSP_SILO_ENUM_CALLBACK EnumFn);
 
 /* process buffers */
-#define FSP_WRITE_CONTEXT_SHARED_FLAG       ((UINT_PTR)1)
-#define FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG ((UINT_PTR)2)
-#define FSP_WRITE_CONTEXT_FLAGS_MASK        (FSP_WRITE_CONTEXT_SHARED_FLAG | FSP_WRITE_CONTEXT_DEFERRED_MDL_FLAG)
+#define FSP_WRITE_CONTEXT_SHARED_FLAG   ((UINT_PTR)1)
 VOID FspFastIoBufferInitialize(VOID);
 VOID FspFastIoBufferFinalize(VOID);
 VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses);
@@ -1275,20 +1273,21 @@ typedef struct
     BOOLEAN RingStopped;
     BOOLEAN RingRundownNeedsReinit;
     UINT32 RingEpochSeq;
-    /* [长期有效] 读多写少高并发状态提示（0=低并发/单发，1=高并发 Pending+Active>=2；仅状态跳变时写入，稳态 0 写零跨核乒乓） */
-    __declspec(align(64)) volatile LONG RingHighConcurrency;
+    /* [长期有效] 统一原子未完成计数（覆盖入队 PendingCsq -> 完成/取消终态），64B 独立缓存行隔离，
+     * 读侧直接以 ReadNoFence < 2 判定低并发，彻底消除双源乱序写回旧值与假高并发粘滞。 */
+    __declspec(align(64)) volatile LONG RingInFlightAll;
     /* FSP-Passthrough v1 卷级状态 */
     struct _FSP_PASSTHROUGH_VOLUME *Passthrough;
-    /* [长期有效] 卷级诊断计数（与 RingSession / RingHighConcurrency 缓存行隔离，消除 False Sharing） */
+    /* [长期有效] 卷级分桶原子诊断计数（每槽独立 64B 缓存行，与 RingSession / RingInFlightAll / Passthrough 隔离） */
     __declspec(align(64)) struct
     {
-        __declspec(align(64)) LONG64 ConcurrentWriteHits;
+        __declspec(align(64)) volatile LONG64 ConcurrentWriteHits;
+        volatile LONG64 ZeroMdlWriteHits;
+        volatile LONG64 ZeroMdlWriteFallbacks;
     } DiagCpuSlots[8];
     volatile LONG64 DiagConcurrentWriteExclusiveFallbacks;
     volatile LONG64 DiagStandbyEvicted;
     volatile LONG64 DiagStandbySkipped;
-    volatile LONG64 DiagZeroMdlWriteHits;
-    volatile LONG64 DiagZeroMdlWriteFallbacks;
     volatile LONG64 DiagInvalidatedFiles;
     volatile LONG64 DiagFsctlForwarded;
     FSP_FSCTL_DECLSPEC_ALIGN UINT8 FsextData[];
@@ -1306,8 +1305,23 @@ static inline BOOLEAN FspRingShouldDeferWriteMdl(
     return 0 < WriteLength &&
         WriteLength <= FSP_RING_ZERO_MDL_MAX_SIZE &&
         0 != ReadPointerAcquire((PVOID volatile *)&Ext->RingSession) &&
-        0 == ReadAcquire(&Ext->RingHighConcurrency);
+        ReadNoFence(&Ext->RingInFlightAll) < 2L;
 }
+BOOLEAN FspRingTryPreCopyWrite(
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
+    PIRP Irp,
+    ULONG WriteLength,
+    PVOID *PPreCopySession,
+    PVOID *PPreCopyTag,
+    NTSTATUS *PStatus);
+VOID FspRingAbortPreCopyWrite(
+    PVOID PreCopySession,
+    PVOID PreCopyTag);
+BOOLEAN FspRingTryPostPreCopiedWriteIrp(
+    FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
+    PIRP Irp,
+    PVOID PreCopySession,
+    NTSTATUS *PResult);
 BOOLEAN FspRingTryPostIrp(
     FSP_FSVOL_DEVICE_EXTENSION *FsvolDeviceExtension,
     PIRP Irp,
