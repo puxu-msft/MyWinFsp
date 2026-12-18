@@ -652,9 +652,10 @@ acquire_exclusive:
             goto acquire_exclusive;
         }
 
-        Result = FspFileNodeOplockCheckAsync(
+        BOOLEAN OplockReleasedLock = FALSE;
+        Result = FspFileNodeOplockCheckAsyncTracked(
             FileNode, FspFileNodeAcquireFull, FspFsvolWriteNonCached,
-            Irp);
+            Irp, &OplockReleasedLock);
         if (STATUS_PENDING == Result)
         {
             if (0 != PreCopySession)
@@ -668,7 +669,10 @@ acquire_exclusive:
         }
         if (!NT_SUCCESS(Result))
         {
-            FspFileNodeRelease(FileNode, Full);
+            /* 若 FspFileNodeOplockPrepare 已释放 FCB 锁但随后的 FspWqCreateIrpWorkItem OOM 抛出异常，
+             * OplockReleasedLock == TRUE，绝不再重复释放 FCB 锁（保持 M-01 与单次释放不变量）。 */
+            if (!OplockReleasedLock)
+                FspFileNodeRelease(FileNode, Full);
             if (0 != PreCopySession)
                 FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
             return Result;

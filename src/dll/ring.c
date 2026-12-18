@@ -969,8 +969,9 @@ FSP_API NTSTATUS FspRingClientStart(FSP_RING_CLIENT *Client)
         if (0 == Client->Queues[q].PumpThread)
         {
             NTSTATUS Err = FspNtStatusFromWin32(GetLastError());
-            (VOID)FspRingClientStop(Client, 0);
-            return Err;
+            NTSTATUS StopSt = FspRingClientStop(Client, 0);
+            /* 若回滚停止已启动的泵线程超时，优先透传 STATUS_IO_TIMEOUT 阻止调用方继续释放仍被引用的宿主对象 */
+            return !NT_SUCCESS(StopSt) ? StopSt : Err;
         }
     }
 

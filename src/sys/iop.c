@@ -81,13 +81,18 @@ static PAGED_LOOKASIDE_LIST FspIopRequestLookaside;
 static BOOLEAN FspIopRequestLookasideInitialized = FALSE;
 static FSP_IOP_LOOKASIDE_CPU_SLOT FspIopLookasideSlots[8];
 
-/* Lookaside 内部仅在 SList 为空（真实 Miss）时调用此分配回调，从而精确区分 SList 命中与池回退 */
+/* Lookaside 内部仅在 SList 为空（真实 Miss）时调用此分配回调；仅池分配成功时计入 LookasidePoolMisses，
+ * OOM 失败时由调用点计入 BypassMisses，避免 Allocates - PoolMisses 少算真实 SList 命中数。 */
 static PVOID FspIopLookasideAllocMiss(
     POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag)
 {
-    ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
-    InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].LookasidePoolMisses);
-    return ExAllocatePoolWithTag(PoolType, NumberOfBytes, Tag);
+    PVOID Ptr = ExAllocatePoolWithTag(PoolType, NumberOfBytes, Tag);
+    if (0 != Ptr)
+    {
+        ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
+        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].LookasidePoolMisses);
+    }
+    return Ptr;
 }
 
 VOID FspIopInitialize(VOID)
@@ -161,7 +166,7 @@ NTSTATUS FspIopCreateRequestFunnel(
         }
         else
         {
-            /* 失败时 FspIopLookasideAllocMiss 已记录一次 LookasidePoolMisses，绝不重复计账 */
+            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].BypassMisses);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }

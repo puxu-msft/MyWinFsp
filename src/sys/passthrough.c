@@ -239,11 +239,16 @@ static VOID FspPassthroughMapRelease(FSP_PASSTHROUGH_MAP *Map)
     ExFreePoolWithTag(Map, FSP_PASSTHROUGH_POOL_TAG);
 }
 
-/* 非分页安全释放 FileNode 共享/排他 Full 锁（仅访问非分页 Ctx 缓存的 ERESOURCE 指针，安全支持 DISPATCH_LEVEL） */
+/* 非分页安全释放 FileNode 共享/排他 Full 锁（仅访问非分页 Ctx 缓存的 ERESOURCE 指针；
+ * < DISPATCH_LEVEL 时自动进入临界区禁用普通内核 APC，满足 WDK 与 Driver Verifier 前置条件；DISPATCH_LEVEL 零开销） */
 static VOID FspPassthroughReleaseFileNodeOwner(
     FSP_PASSTHROUGH_DIRECT_CTX *Ctx)
 {
     ERESOURCE_THREAD OwnerThread = (ERESOURCE_THREAD)((UINT_PTR)Ctx | 3);
+    BOOLEAN NeedCriticalRegion = (KeGetCurrentIrql() < DISPATCH_LEVEL);
+
+    if (NeedCriticalRegion)
+        KeEnterCriticalRegion();
 
 #if !defined(FSP_FILE_NODE_NO_PGIO)
     if (0 != Ctx->PagingIoResource)
@@ -251,6 +256,9 @@ static VOID FspPassthroughReleaseFileNodeOwner(
 #endif
     if (0 != Ctx->MainResource)
         ExReleaseResourceForThreadLite(Ctx->MainResource, OwnerThread);
+
+    if (NeedCriticalRegion)
+        KeLeaveCriticalRegion();
 
     FspIrpSetFlags(Ctx->UpperIrp, FspIrpFlags(Ctx->UpperIrp) & (~FspFileNodeAcquireFull & 3));
 }
@@ -786,7 +794,8 @@ static BOOLEAN FspPassthroughTryDirectIo(
         Length > FSP_PASSTHROUGH_MAX_DIRECT_IO_LENGTH ||
         0 > FileOffset.QuadPart ||
         0 == UpperIrp->MdlAddress ||
-        MmGetMdlByteCount(UpperIrp->MdlAddress) < Length)
+        MmGetMdlByteCount(UpperIrp->MdlAddress) < Length ||
+        UpperIrp->Cancel)
     {
         return FALSE;
     }
@@ -907,7 +916,60 @@ static BOOLEAN FspPassthroughTryDirectIo(
         return FALSE;
     }
 
-    /* 准备上下文与对象引用：此后不再可能因资源不足回退，正式接管 UpperIrp */
+    /* 构造零拷贝下层 IRP_MJ_READ / IRP_MJ_WRITE（直接复用 UpperIrp->MdlAddress） */
+    SubIrp->MdlAddress = UpperIrp->MdlAddress;
+    SubIrp->UserBuffer = MmGetMdlVirtualAddress(UpperIrp->MdlAddress);
+    SubIrp->Flags = IRP_NOCACHE | (IsWrite ? IRP_WRITE_OPERATION : IRP_READ_OPERATION);
+    SubIrp->RequestorMode = KernelMode;
+    SubIrp->Tail.Overlay.Thread = PsGetCurrentThread();
+    SubIrp->Tail.Overlay.OriginalFileObject = Backing->FileObject;
+
+    PIO_STACK_LOCATION UpperSp = IoGetCurrentIrpStackLocation(UpperIrp);
+    PIO_STACK_LOCATION NextSp = IoGetNextIrpStackLocation(SubIrp);
+    NextSp->MajorFunction = IsWrite ? IRP_MJ_WRITE : IRP_MJ_READ;
+    NextSp->MinorFunction = 0;
+    NextSp->Flags = 0;
+    if (IsWrite && (FlagOn(FileObject->Flags, FO_WRITE_THROUGH) || FlagOn(UpperSp->Flags, SL_WRITE_THROUGH)))
+        NextSp->Flags |= SL_WRITE_THROUGH;
+    NextSp->FileObject = Backing->FileObject;
+    NextSp->DeviceObject = Backing->TargetDeviceObject;
+    if (IsWrite)
+    {
+        NextSp->Parameters.Write.Length = Length;
+        NextSp->Parameters.Write.Key = 0;
+        NextSp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)PhysOffset;
+    }
+    else
+    {
+        NextSp->Parameters.Read.Length = Length;
+        NextSp->Parameters.Read.Key = 0;
+        NextSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)PhysOffset;
+    }
+
+    /* [长期有效] 在任何不可回退状态变更前注册 IoSetCompletionRoutineEx：
+     * - I/O Manager 持有 FsvolDeviceObject/驱动映像保活引用直至 SubIrpCompletion 彻底 ret 返回，
+     *   彻底消除快路径释放 Vol->IoRundown 后的驱动卸载竞态窗口；
+     * - 失败时直接干净回退常规路径（尚未移交 FCB 锁、未删除残留 Request、未标记 Pending）；
+     * - 注册成功后零早退分支，无条件直达 IoCallDriver，绝不泄漏 IoSetCompletionRoutineEx 内部引用。 */
+    NTSTATUS CompRegStatus = IoSetCompletionRoutineEx(
+        FsvolDeviceObject,
+        SubIrp,
+        FspPassthroughSubIrpCompletion,
+        Ctx,
+        TRUE, TRUE, TRUE);
+    if (!NT_SUCCESS(CompRegStatus))
+    {
+        SubIrp->MdlAddress = 0;
+        IoFreeIrp(SubIrp);
+        FspPassthroughFreeCtx(Ctx);
+        ExReleaseRundownProtection(&Backing->Rundown);
+        ExReleaseRundownProtection(&Map->IoRundown);
+        FspPassthroughMapRelease(Map);
+        ExReleaseRundownProtectionCacheAware(Vol->IoRundown);
+        return FALSE;
+    }
+
+    /* 准备上下文与对象引用：此后无任何失败或早退分支，正式接管 UpperIrp 并必达 IoCallDriver */
     if (0 != FspIrpRequest(UpperIrp))
     {
         /* 若上层 IRP 经由 FspWqRepostIrpWorkItem 重投递，接管前在 PASSIVE_LEVEL 清理残留 Request/WorkItem 防池泄漏 */
@@ -945,42 +1007,6 @@ static BOOLEAN FspPassthroughTryDirectIo(
     /* 将 FileNode Full 锁所有权转移给异步上下文 Ctx（与常规路径 Request 所有权语义对称） */
     FspFileNodeSetOwner(FileNode, Full, Ctx);
 
-    /* 构造零拷贝下层 IRP_MJ_READ / IRP_MJ_WRITE（直接复用 UpperIrp->MdlAddress） */
-    SubIrp->MdlAddress = UpperIrp->MdlAddress;
-    SubIrp->UserBuffer = MmGetMdlVirtualAddress(UpperIrp->MdlAddress);
-    SubIrp->Flags = IRP_NOCACHE | (IsWrite ? IRP_WRITE_OPERATION : IRP_READ_OPERATION);
-    SubIrp->RequestorMode = KernelMode;
-    SubIrp->Tail.Overlay.Thread = PsGetCurrentThread();
-    SubIrp->Tail.Overlay.OriginalFileObject = Backing->FileObject;
-
-    PIO_STACK_LOCATION UpperSp = IoGetCurrentIrpStackLocation(UpperIrp);
-    PIO_STACK_LOCATION NextSp = IoGetNextIrpStackLocation(SubIrp);
-    NextSp->MajorFunction = IsWrite ? IRP_MJ_WRITE : IRP_MJ_READ;
-    NextSp->MinorFunction = 0;
-    NextSp->Flags = 0;
-    if (IsWrite && (FlagOn(FileObject->Flags, FO_WRITE_THROUGH) || FlagOn(UpperSp->Flags, SL_WRITE_THROUGH)))
-        NextSp->Flags |= SL_WRITE_THROUGH;
-    NextSp->FileObject = Backing->FileObject;
-    NextSp->DeviceObject = Backing->TargetDeviceObject;
-    if (IsWrite)
-    {
-        NextSp->Parameters.Write.Length = Length;
-        NextSp->Parameters.Write.Key = 0;
-        NextSp->Parameters.Write.ByteOffset.QuadPart = (LONGLONG)PhysOffset;
-    }
-    else
-    {
-        NextSp->Parameters.Read.Length = Length;
-        NextSp->Parameters.Read.Key = 0;
-        NextSp->Parameters.Read.ByteOffset.QuadPart = (LONGLONG)PhysOffset;
-    }
-
-    IoSetCompletionRoutine(
-        SubIrp,
-        FspPassthroughSubIrpCompletion,
-        Ctx,
-        TRUE, TRUE, TRUE);
-
     /* 更新文件系统统计计数（与常规非缓存路径口径一致） */
     FSP_STATISTICS *Statistics = FspFsvolDeviceStatistics(FsvolDeviceObject);
     if (IsWrite)
@@ -998,50 +1024,10 @@ static BOOLEAN FspPassthroughTryDirectIo(
 
     InterlockedIncrement(&Vol->ActiveDirectIrps);
 
-    /* 标记上层 IRP Pending 并注册可取消例程 */
+    /* 标记上层 IRP Pending 并注册可取消例程，随后无条件交由下层驱动执行 */
     UpperIrp->Tail.Overlay.DriverContext[3] = Ctx;
     IoMarkIrpPending(UpperIrp);
     IoSetCancelRoutine(UpperIrp, FspPassthroughCancelRoutine);
-
-    /* 竞态防护：若上层 IRP 在设置取消例程前已被请求取消，不下发 SubIrp 直接按 2-Gate 取消完成 */
-    if (UpperIrp->Cancel)
-    {
-        if (0 != IoSetCancelRoutine(UpperIrp, 0))
-        {
-            Ctx->SubIrp = 0;
-            FspPassthroughFreeSubIrp(Ctx, SubIrp);
-            Ctx->FinalStatus = STATUS_CANCELLED;
-            Ctx->FinalInformation = 0;
-            FspPassthroughCompleteUpperIrp(Ctx);
-            *PResult = STATUS_PENDING;
-            return TRUE;
-        }
-        else
-        {
-            /* CancelRoutine 已被触发：在 CancelLock 下安全交接 SubIrp，走 2-Gate 唯一完成 */
-            KeAcquireSpinLock(&Ctx->CancelLock, &Irql);
-            PIRP FreeNow = Ctx->SubIrp;
-            Ctx->SubIrp = 0;
-            if (Ctx->CancelActive)
-            {
-                Ctx->SubIrpDeferredFree = (0 != FreeNow) ? FreeNow : SubIrp;
-                FreeNow = 0;
-            }
-            else if (0 == FreeNow)
-            {
-                FreeNow = SubIrp;
-            }
-            KeReleaseSpinLock(&Ctx->CancelLock, Irql);
-
-            FspPassthroughFreeSubIrp(Ctx, FreeNow);
-            Ctx->FinalStatus = STATUS_CANCELLED;
-            Ctx->FinalInformation = 0;
-            if (2 == InterlockedIncrement(&Ctx->CancelDone))
-                FspPassthroughCompleteUpperIrp(Ctx);
-            *PResult = STATUS_PENDING;
-            return TRUE;
-        }
-    }
 
     /* 下发异步直通 IRP 至底层物理设备驱动（NTFS / 卷驱动） */
     (VOID)IoCallDriver(Backing->TargetDeviceObject, SubIrp);

@@ -2156,11 +2156,12 @@ NTSTATUS FspFileNodeOplockBreakHandle(FSP_FILE_NODE *FileNode, PIRP Irp, ULONG F
     return FspOplockBreakH(FspFileNodeAddrOfOplock(FileNode), Irp, Flags, 0, 0, 0);
 }
 static inline
-NTSTATUS FspFileNodeOplockCheckAsyncEx(
+NTSTATUS FspFileNodeOplockCheckAsyncTrackedEx(
     FSP_FILE_NODE *FileNode, ULONG AcquireFlags, PVOID PrepareContext,
     PIRP Irp,
     POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
-    POPLOCK_FS_PREPOST_IRP PostIrpRoutine)
+    POPLOCK_FS_PREPOST_IRP PostIrpRoutine,
+    PBOOLEAN PLockReleased)
 {
     FSP_FILE_NODE_OPLOCK_CONTEXT OplockContext;
     NTSTATUS Result;
@@ -2183,12 +2184,29 @@ NTSTATUS FspFileNodeOplockCheckAsyncEx(
         Result = STATUS_PENDING;
     }
 #endif
+    if (0 != PLockReleased)
+        *PLockReleased = (0 == OplockContext.FileNode);
     return Result;
+}
+static inline
+NTSTATUS FspFileNodeOplockCheckAsyncEx(
+    FSP_FILE_NODE *FileNode, ULONG AcquireFlags, PVOID PrepareContext,
+    PIRP Irp,
+    POPLOCK_WAIT_COMPLETE_ROUTINE CompletionRoutine,
+    POPLOCK_FS_PREPOST_IRP PostIrpRoutine)
+{
+    return FspFileNodeOplockCheckAsyncTrackedEx(
+        FileNode, AcquireFlags, PrepareContext, Irp,
+        CompletionRoutine, PostIrpRoutine, 0);
 }
 static inline
 PVOID FspFileNodeReleaseForOplock(FSP_FILE_NODE_OPLOCK_CONTEXT *OplockContext)
 {
-    FspFileNodeReleaseF(OplockContext->FileNode, OplockContext->AcquireFlags);
+    if (0 != OplockContext->FileNode)
+    {
+        FspFileNodeReleaseF(OplockContext->FileNode, OplockContext->AcquireFlags);
+        OplockContext->FileNode = 0;
+    }
     return OplockContext->PrepareContext;
 }
 VOID FspFileNodeOplockPrepare(PVOID Context, PIRP Irp);
@@ -2196,6 +2214,9 @@ VOID FspFileNodeOplockComplete(PVOID Context, PIRP Irp);
 #define FspFileNodeOplockCheckAsync(FileNode, AcquireFlags, PrepareContext, Irp)\
     FspFileNodeOplockCheckAsyncEx(FileNode, AcquireFlags, (PVOID)(UINT_PTR)PrepareContext, Irp,\
         FspFileNodeOplockComplete,FspFileNodeOplockPrepare)
+#define FspFileNodeOplockCheckAsyncTracked(FileNode, AcquireFlags, PrepareContext, Irp, PLockReleased)\
+    FspFileNodeOplockCheckAsyncTrackedEx(FileNode, AcquireFlags, (PVOID)(UINT_PTR)PrepareContext, Irp,\
+        FspFileNodeOplockComplete,FspFileNodeOplockPrepare,PLockReleased)
 
 /* multiversion support */
 typedef

@@ -3417,6 +3417,13 @@ NTSTATUS MemfsStart(MEMFS *Memfs)
         Result = FspRingClientStart(Memfs->RingClient);
         if (!NT_SUCCESS(Result))
         {
+            NTSTATUS StopSt = FspRingClientStop(Memfs->RingClient, 0);
+            if (!NT_SUCCESS(StopSt))
+            {
+                /* 部分泵线程回滚未在超时内退出：置 RingStopFailed 阻止后续 MemfsDelete 销毁仍被引用的对象 */
+                Memfs->RingStopFailed = TRUE;
+                return StopSt;
+            }
             FspRingClientDelete(Memfs->RingClient);
             Memfs->RingClient = 0;
             FspFileSystemStopDispatcher(Memfs->FileSystem);
@@ -3442,6 +3449,7 @@ VOID MemfsStop(MEMFS *Memfs)
         NTSTATUS StopSt = FspRingClientStop(Memfs->RingClient, &FinalStats);
         if (NT_SUCCESS(StopSt))
         {
+            Memfs->RingStopFailed = FALSE;
             MemfsWriteRingStats(Memfs, &FinalStats);
             FspRingClientDelete(Memfs->RingClient);
             Memfs->RingClient = 0;
