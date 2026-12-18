@@ -529,6 +529,8 @@ static NTSTATUS FspFsvolWriteNonCached(
      * （且单文件策略未显式禁并发）并满足全部前置条件（非 PagingIo、非追加写、非命名流、无偏移溢出、
      * 无活跃缓存/Standby 节、WriteOffset + WriteLength <= FileSize）时，以共享 Full 锁直接放行；
      * 任何不满足或并发竞争均安全退回原 Exclusive Full 路径。
+     * 注意：持有 PreCopySession 预拷小槽时严格只允许非阻塞获取 FCB（Wait=FALSE），防止“占小槽等 FCB”与
+     * “占 FCB 等小槽”形成 ABBA 死锁；竞争时立刻退槽释放 SessionRef 并补锁 MDL 后再走常规阻塞获锁。
      */
     if ((AllowConcurrentWrite || PassthroughSharedOk) &&
         !PagingIo &&
@@ -539,20 +541,29 @@ static NTSTATUS FspFsvolWriteNonCached(
         0 == FileObject->SectionObjectPointer->DataSectionObject &&
         0 == FileObject->SectionObjectPointer->SharedCacheMap)
     {
+        BOOLEAN SharedWait = (0 != PreCopySession) ? FALSE : CanWait;
         Success = DEBUGTEST(90) &&
-            FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, CanWait);
+            FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, SharedWait);
         if (!Success)
         {
             if (0 != PreCopySession)
             {
+                /* 竞争失败：先释放预拷小槽并补锁 MDL，消除持小槽等 FCB 的 ABBA 死锁，再按原 CanWait 重试获锁 */
                 FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
                 PreCopySession = 0;
                 PreCopyTag = 0;
                 Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
                 if (!NT_SUCCESS(Result))
                     return Result;
+                Success = DEBUGTEST(90) &&
+                    FspFileNodeTryAcquireSharedF(FileNode, FspFileNodeAcquireFull, CanWait);
+                if (!Success)
+                    return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
             }
-            return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+            else
+            {
+                return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
+            }
         }
 
         UINT32 LockedPolicy = (UINT32)ReadAcquire(&FileNode->FilePolicy);
@@ -595,9 +606,10 @@ static NTSTATUS FspFsvolWriteNonCached(
 acquire_exclusive:
     if (!SharedLock)
     {
-        /* acquire FileNode exclusive Full */
+        /* 持有 PreCopySession 预拷小槽时严格非阻塞尝试排他锁，杜绝“占小槽等 FCB”ABBA 死锁 */
+        BOOLEAN ExclWait = (0 != PreCopySession) ? FALSE : CanWait;
         Success = DEBUGTEST(90) &&
-            FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, CanWait);
+            FspFileNodeTryAcquireExclusiveF(FileNode, FspFileNodeAcquireFull, ExclWait);
         if (!Success)
         {
             if (0 != PreCopySession)
@@ -608,6 +620,7 @@ acquire_exclusive:
                 Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
                 if (!NT_SUCCESS(Result))
                     return Result;
+                goto acquire_exclusive;
             }
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
         }
@@ -644,7 +657,13 @@ acquire_exclusive:
             Irp);
         if (STATUS_PENDING == Result)
         {
-            ASSERT(0 == PreCopySession);
+            if (0 != PreCopySession)
+            {
+                /* 防御性兜底：绝不携带未归还的预拷小槽与 Session 引用进入异步 Oplock 等待 */
+                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+                PreCopySession = 0;
+                PreCopyTag = 0;
+            }
             return Result;
         }
         if (!NT_SUCCESS(Result))
@@ -668,6 +687,20 @@ acquire_exclusive:
     /* if this is a non-cached transfer on a cached file then flush and purge the file */
     if (!PagingIo && 0 != FileObject->SectionObjectPointer->DataSectionObject)
     {
+        if (0 != PreCopySession)
+        {
+            /* 刷缓存会触发同步分页写消费 Ring 小槽：必须先释放 FCB 锁与预拷小槽再补锁 MDL，彻底杜绝单槽 ABBA 死锁 */
+            FspFileNodeRelease(FileNode, Full);
+            FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
+            PreCopySession = 0;
+            PreCopyTag = 0;
+            Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
+            if (!NT_SUCCESS(Result))
+                return Result;
+            SharedLock = FALSE;
+            goto acquire_exclusive;
+        }
+
         if (SharedLock)
         {
             /* 并发缓存读抢先初始化了 DataSectionObject：释放共享锁退回排他刷缓路径 */
@@ -681,15 +714,6 @@ acquire_exclusive:
         if (!CanWait)
         {
             FspFileNodeRelease(FileNode, Full);
-            if (0 != PreCopySession)
-            {
-                FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
-                PreCopySession = 0;
-                PreCopyTag = 0;
-                Result = FspLockUserBuffer(Irp, WriteLength, IoReadAccess);
-                if (!NT_SUCCESS(Result))
-                    return Result;
-            }
             return FspWqRepostIrpWorkItem(Irp, FspFsvolWriteNonCached, 0);
         }
 
@@ -832,10 +856,11 @@ acquire_exclusive:
             return PostResult;
 
         /* 极罕见竞态（预拷后至投递前遭遇并发 DETACH / 会话故障）：
-         * 必须先清零 RequestFini、释放 FCB 锁并退还预拷槽，再在无 FCB 锁下补锁 MDL 重走标准路径（严守 M-01）。 */
+         * FspIopResetRequest(Request, 0) 会调用旧 RequestFini（FspFsvolWriteNonCachedRequestFini）
+         * 精确释放 1 次 Request 持有的 FCB 锁并清空 RequestFini/Context，绝不可再重复调 FspFileNodeReleaseOwner；
+         * 随后归还预拷槽并释放 SessionRef，在无 FCB 锁下补锁 MDL 重走标准路径（严守 M-01）。 */
         FspIopRequestContext(Request, FspIopRequestExtraContext) = 0;
         FspIopResetRequest(Request, 0);
-        FspFileNodeReleaseOwner(FileNode, Full, Request);
         FspRingAbortPreCopyWrite(PreCopySession, PreCopyTag);
         PreCopySession = 0;
         PreCopyTag = 0;

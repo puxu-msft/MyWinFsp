@@ -72,20 +72,30 @@ NTSTATUS FspIopDispatchComplete(PIRP Irp, FSP_FSCTL_TRANSACT_RSP *Response);
 
 typedef __declspec(align(64)) struct _FSP_IOP_LOOKASIDE_CPU_SLOT
 {
-    volatile LONG64 Hits;
-    volatile LONG64 Misses;
+    volatile LONG64 LookasideAllocates;
+    volatile LONG64 LookasidePoolMisses;
+    volatile LONG64 BypassMisses;
 } FSP_IOP_LOOKASIDE_CPU_SLOT;
 
 static PAGED_LOOKASIDE_LIST FspIopRequestLookaside;
 static BOOLEAN FspIopRequestLookasideInitialized = FALSE;
 static FSP_IOP_LOOKASIDE_CPU_SLOT FspIopLookasideSlots[8];
 
+/* Lookaside 内部仅在 SList 为空（真实 Miss）时调用此分配回调，从而精确区分 SList 命中与池回退 */
+static PVOID FspIopLookasideAllocMiss(
+    POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag)
+{
+    ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
+    InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].LookasidePoolMisses);
+    return ExAllocatePoolWithTag(PoolType, NumberOfBytes, Tag);
+}
+
 VOID FspIopInitialize(VOID)
 {
     RtlZeroMemory(FspIopLookasideSlots, sizeof(FspIopLookasideSlots));
     ExInitializePagedLookasideList(
         &FspIopRequestLookaside,
-        0, 0,
+        FspIopLookasideAllocMiss, 0,
         0,
         FSP_IOP_REQUEST_FIXED_SIZE,
         FSP_ALLOC_INTERNAL_TAG,
@@ -106,17 +116,19 @@ VOID FspIopFinalize(VOID)
 
 VOID FspIopGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
-    UINT64 Hits = 0;
-    UINT64 Misses = 0;
+    UINT64 Allocates = 0;
+    UINT64 PoolMisses = 0;
+    UINT64 BypassMisses = 0;
     for (UINT32 i = 0; i < 8U; i++)
     {
-        Hits += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].Hits, 0, 0);
-        Misses += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].Misses, 0, 0);
+        Allocates += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].LookasideAllocates, 0, 0);
+        PoolMisses += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].LookasidePoolMisses, 0, 0);
+        BypassMisses += (UINT64)InterlockedCompareExchange64(&FspIopLookasideSlots[i].BypassMisses, 0, 0);
     }
     if (0 != PHits)
-        *PHits = Hits;
+        *PHits = (Allocates >= PoolMisses) ? (Allocates - PoolMisses) : 0ULL;
     if (0 != PMisses)
-        *PMisses = Misses;
+        *PMisses = PoolMisses + BypassMisses;
 }
 
 NTSTATUS FspIopCreateRequestFunnel(
@@ -145,17 +157,17 @@ NTSTATUS FspIopCreateRequestFunnel(
         if (0 != RequestHeader)
         {
             FromLookaside = TRUE;
-            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Hits);
+            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].LookasideAllocates);
         }
         else
         {
-            InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
+            /* 失败时 FspIopLookasideAllocMiss 已记录一次 LookasidePoolMisses，绝不重复计账 */
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
     else if (FlagOn(Flags, FspIopCreateRequestMustSucceedFlag))
     {
-        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
+        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].BypassMisses);
         RequestHeader = FspAllocatePoolMustSucceed(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,
@@ -171,7 +183,7 @@ NTSTATUS FspIopCreateRequestFunnel(
     }
     else
     {
-        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].Misses);
+        InterlockedIncrement64(&FspIopLookasideSlots[CpuSlot].BypassMisses);
         RequestHeader = ExAllocatePoolWithTag(
             FlagOn(Flags, FspIopCreateRequestNonPagedFlag) ? NonPagedPool : PagedPool,
             sizeof *RequestHeader + sizeof *Request + ExtraSize + REQ_HEADER_ALIGN_OVERHEAD,

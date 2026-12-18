@@ -65,8 +65,9 @@ enum
 
 typedef __declspec(align(64)) struct _FSP_FASTIO_LOOKASIDE_CPU_SLOT
 {
-    volatile LONG64 Hits;
-    volatile LONG64 Misses;
+    volatile LONG64 LookasideAllocates;
+    volatile LONG64 LookasidePoolMisses;
+    volatile LONG64 BypassMisses;
 } FSP_FASTIO_LOOKASIDE_CPU_SLOT;
 
 static NPAGED_LOOKASIDE_LIST FspFastIoTransactLookaside;
@@ -74,19 +75,29 @@ static NPAGED_LOOKASIDE_LIST FspFastIoTransactBatchLookaside;
 static BOOLEAN FspFastIoBuffersInitialized = FALSE;
 static FSP_FASTIO_LOOKASIDE_CPU_SLOT FspFastIoLookasideSlots[8];
 
+static PVOID FspFastIoLookasideAllocMiss(
+    POOL_TYPE PoolType, SIZE_T NumberOfBytes, ULONG Tag)
+{
+    ULONG CpuSlot = KeGetCurrentProcessorNumber() & 7U;
+    InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].LookasidePoolMisses);
+    return ExAllocatePoolWithTag(PoolType, NumberOfBytes, Tag);
+}
+
 VOID FspFastIoGetLookasideStats(PUINT64 PHits, PUINT64 PMisses)
 {
-    UINT64 Hits = 0;
-    UINT64 Misses = 0;
+    UINT64 Allocates = 0;
+    UINT64 PoolMisses = 0;
+    UINT64 BypassMisses = 0;
     for (UINT32 i = 0; i < 8U; i++)
     {
-        Hits += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].Hits, 0, 0);
-        Misses += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].Misses, 0, 0);
+        Allocates += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].LookasideAllocates, 0, 0);
+        PoolMisses += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].LookasidePoolMisses, 0, 0);
+        BypassMisses += (UINT64)InterlockedCompareExchange64(&FspFastIoLookasideSlots[i].BypassMisses, 0, 0);
     }
     if (0 != PHits)
-        *PHits = Hits;
+        *PHits = (Allocates >= PoolMisses) ? (Allocates - PoolMisses) : 0ULL;
     if (0 != PMisses)
-        *PMisses = Misses;
+        *PMisses = PoolMisses + BypassMisses;
 }
 
 VOID FspFastIoBufferInitialize(VOID)
@@ -96,14 +107,14 @@ VOID FspFastIoBufferInitialize(VOID)
     RtlZeroMemory(FspFastIoLookasideSlots, sizeof(FspFastIoLookasideSlots));
     ExInitializeNPagedLookasideList(
         &FspFastIoTransactLookaside,
-        0, 0,
+        FspFastIoLookasideAllocMiss, 0,
         LookasideFlags,
         FSP_FSCTL_TRANSACT_RSP_SIZEMAX,
         FSP_ALLOC_INTERNAL_TAG,
         0);
     ExInitializeNPagedLookasideList(
         &FspFastIoTransactBatchLookaside,
-        0, 0,
+        FspFastIoLookasideAllocMiss, 0,
         LookasideFlags,
         FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN,
         FSP_ALLOC_INTERNAL_TAG,
@@ -133,11 +144,10 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactLookaside);
             if (0 != Ptr)
             {
-                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Hits);
+                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].LookasideAllocates);
                 *PBufKind = FspFastIoBufSingle;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
             return 0;
         }
         if (FSP_FSCTL_TRANSACT_BATCH_BUFFER_SIZEMIN >= BufferSize)
@@ -145,16 +155,15 @@ static inline PVOID FspFastIoAllocSystemBuffer(ULONG BufferSize, ULONG *PBufKind
             PVOID Ptr = ExAllocateFromNPagedLookasideList(&FspFastIoTransactBatchLookaside);
             if (0 != Ptr)
             {
-                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Hits);
+                InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].LookasideAllocates);
                 *PBufKind = FspFastIoBufBatch;
                 return Ptr;
             }
-            InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
             return 0;
         }
     }
 
-    InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].Misses);
+    InterlockedIncrement64(&FspFastIoLookasideSlots[CpuSlot].BypassMisses);
     *PBufKind = FspFastIoBufPool;
     return FspAllocNonPaged(BufferSize);
 }

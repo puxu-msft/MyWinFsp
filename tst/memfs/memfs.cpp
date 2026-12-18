@@ -397,6 +397,7 @@ typedef struct _MEMFS
 #if !defined(MEMFS_NO_RING)
     BOOLEAN RingEnabled;
     BOOLEAN RingAsyncEnabled;
+    BOOLEAN RingStopFailed;
     ULONG RingAsyncDelayUs;
     volatile LONG AsyncStopping;
     volatile LONG AsyncInflight;
@@ -3360,6 +3361,9 @@ NTSTATUS MemfsConfigureRing(
 VOID MemfsDelete(MEMFS *Memfs)
 {
 #if !defined(MEMFS_NO_RING)
+    if (Memfs->RingStopFailed)
+        return;
+
     if (0 != Memfs->RingClient)
     {
         FspRingClientDelete(Memfs->RingClient);
@@ -3435,10 +3439,19 @@ VOID MemfsStop(MEMFS *Memfs)
     {
         FSP_RING_STATS FinalStats;
         memset(&FinalStats, 0, sizeof(FinalStats));
-        (VOID)FspRingClientStop(Memfs->RingClient, &FinalStats);
-        MemfsWriteRingStats(Memfs, &FinalStats);
-        FspRingClientDelete(Memfs->RingClient);
-        Memfs->RingClient = 0;
+        NTSTATUS StopSt = FspRingClientStop(Memfs->RingClient, &FinalStats);
+        if (NT_SUCCESS(StopSt))
+        {
+            MemfsWriteRingStats(Memfs, &FinalStats);
+            FspRingClientDelete(Memfs->RingClient);
+            Memfs->RingClient = 0;
+        }
+        else
+        {
+            /* 泵线程未能在超时内退出：拒绝后续销毁仍被引用的 FileSystem 与 Memfs（防用户态 UAF） */
+            Memfs->RingStopFailed = TRUE;
+            return;
+        }
     }
 #endif
 

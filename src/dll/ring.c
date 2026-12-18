@@ -1022,9 +1022,10 @@ FSP_API NTSTATUS FspRingClientStop(FSP_RING_CLIENT *Client, FSP_RING_STATS *Fina
         }
     }
 
-    /* 严禁在泵线程尚未退出时解映射共享视图（防用户态 UAF 崩溃）：保留映射与线程句柄并明确报错 */
+    /* 严禁在泵线程尚未退出时解映射共享视图（防用户态 UAF 崩溃）：
+     * 返回非 NT_SUCCESS 的 STATUS_IO_TIMEOUT（注意 STATUS_TIMEOUT 满足 NT_SUCCESS == TRUE） */
     if (!AllExited)
-        return STATUS_TIMEOUT;
+        return STATUS_IO_TIMEOUT;
 
     NTSTATUS Status = STATUS_SUCCESS;
     if (Client->Attached)
