@@ -1423,6 +1423,7 @@ VOID FspDeviceDelete(PDEVICE_OBJECT DeviceObject);
 VOID FspDeviceDoIoDeleteDevice(PDEVICE_OBJECT DeviceObject);
 BOOLEAN FspDeviceReference(PDEVICE_OBJECT DeviceObject);
 VOID FspDeviceDereference(PDEVICE_OBJECT DeviceObject);
+BOOLEAN FspDeviceTryDereferenceFast(PDEVICE_OBJECT DeviceObject);
 static inline
 VOID FspFsvolDeviceVolumeDeleteAcquireShared(PDEVICE_OBJECT DeviceObject)
 {
@@ -1851,6 +1852,8 @@ typedef struct FSP_FILE_NODE
 } FSP_FILE_NODE;
 
 /* FSP-Passthrough v1 内核接口 */
+VOID FspPassthroughDriverInitialize(VOID);
+VOID FspPassthroughDriverFinalize(VOID);
 NTSTATUS FspPassthroughVolumeInit(PDEVICE_OBJECT FsvolDeviceObject);
 VOID FspPassthroughVolumeStop(PDEVICE_OBJECT FsvolDeviceObject);
 VOID FspPassthroughVolumeFini(PDEVICE_OBJECT FsvolDeviceObject);

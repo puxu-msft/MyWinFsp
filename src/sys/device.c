@@ -270,6 +270,27 @@ VOID FspDeviceDereference(PDEVICE_OBJECT DeviceObject)
         FspDeviceDelete(DeviceObject);
 }
 
+/* [长期有效] <= DISPATCH_LEVEL 安全快路径解引用：仅当 RefCount > 1 时递减并返回 TRUE；
+ * 若当前是最后 1 个引用（需在 PASSIVE_LEVEL 调用分页 FspDeviceDelete）则不动计数并返回 FALSE。 */
+BOOLEAN FspDeviceTryDereferenceFast(PDEVICE_OBJECT DeviceObject)
+{
+    // !PAGED_CODE();
+
+    BOOLEAN Done = FALSE;
+    FSP_DEVICE_EXTENSION *DeviceExtension = FspDeviceExtension(DeviceObject);
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&DeviceExtension->SpinLock, &Irql);
+    if (DeviceExtension->RefCount > 1)
+    {
+        DeviceExtension->RefCount--;
+        Done = TRUE;
+    }
+    KeReleaseSpinLock(&DeviceExtension->SpinLock, Irql);
+
+    return Done;
+}
+
 _IRQL_requires_(DISPATCH_LEVEL)
 static BOOLEAN FspDeviceReferenceAtDpcLevel(PDEVICE_OBJECT DeviceObject)
 {

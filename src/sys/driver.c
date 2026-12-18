@@ -135,7 +135,8 @@ NTSTATUS DriverEntry(
     DriverObject->FastIoDispatch = &FspFastIoDispatch;
 
     BOOLEAN InitDoneSilo = FALSE, InitDonePsBuf = FALSE,
-        InitDoneFastIo = FALSE, InitDoneIop = FALSE, InitDoneTimers = FALSE, InitDoneDevices = FALSE;
+        InitDoneFastIo = FALSE, InitDoneIop = FALSE, InitDonePassthrough = FALSE,
+        InitDoneTimers = FALSE, InitDoneDevices = FALSE;
 
     FspDriverObject = DriverObject;
     FspDriverMultiVersionInitialize();
@@ -156,6 +157,9 @@ NTSTATUS DriverEntry(
 
     FspFastIoBufferInitialize();
     InitDoneFastIo = TRUE;
+
+    FspPassthroughDriverInitialize();
+    InitDonePassthrough = TRUE;
 
     Result = FspProcessBufferInitialize();
     if (!NT_SUCCESS(Result))
@@ -187,6 +191,8 @@ exit:
             FspDeviceFinalizeAllTimers();
         if (InitDonePsBuf)
             FspProcessBufferFinalize();
+        if (InitDonePassthrough)
+            FspPassthroughDriverFinalize();
         if (InitDoneFastIo)
             FspFastIoBufferFinalize();
         if (InitDoneIop)
@@ -216,6 +222,8 @@ VOID DriverUnload(
     FspDeviceFinalizeAllTimers();
 
     FspProcessBufferFinalize();
+
+    FspPassthroughDriverFinalize();
 
     FspFastIoBufferFinalize();
 

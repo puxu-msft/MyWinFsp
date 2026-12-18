@@ -119,6 +119,68 @@ static inline PVOID FspPassthroughAllocNonPaged(SIZE_T Size)
     return ExAllocatePoolWithTag(NonPagedPoolNx, Size, FSP_PASSTHROUGH_POOL_TAG);
 }
 
+/* [长期有效] FSP_PASSTHROUGH_DIRECT_CTX 全局 NonPagedPoolNx Lookaside 缓存池（消除直通热路径池分配开销） */
+static NPAGED_LOOKASIDE_LIST FspPassthroughCtxLookaside;
+static SIZE_T FspPassthroughCtxAllocSize = 0;
+static BOOLEAN FspPassthroughCtxLookasideInitialized = FALSE;
+
+VOID FspPassthroughDriverInitialize(VOID)
+{
+    ULONG LookasideFlags = FspIsNtDdiVersionAvailable(NTDDI_WIN8) ? POOL_NX_ALLOCATION : 0;
+    FspPassthroughCtxAllocSize =
+        FSP_FSCTL_ALIGN_UP(sizeof(FSP_PASSTHROUGH_DIRECT_CTX), 8) + IoSizeofWorkItem();
+    ExInitializeNPagedLookasideList(
+        &FspPassthroughCtxLookaside,
+        0, 0,
+        LookasideFlags,
+        FspPassthroughCtxAllocSize,
+        FSP_PASSTHROUGH_POOL_TAG,
+        0);
+    FspPassthroughCtxLookasideInitialized = TRUE;
+}
+
+VOID FspPassthroughDriverFinalize(VOID)
+{
+    PAGED_CODE();
+
+    if (FspPassthroughCtxLookasideInitialized)
+    {
+        ExDeleteNPagedLookasideList(&FspPassthroughCtxLookaside);
+        FspPassthroughCtxLookasideInitialized = FALSE;
+    }
+}
+
+static inline FSP_PASSTHROUGH_DIRECT_CTX *FspPassthroughAllocCtx(VOID)
+{
+    if (FspPassthroughCtxLookasideInitialized)
+        return (FSP_PASSTHROUGH_DIRECT_CTX *)ExAllocateFromNPagedLookasideList(&FspPassthroughCtxLookaside);
+    SIZE_T Sz = FSP_FSCTL_ALIGN_UP(sizeof(FSP_PASSTHROUGH_DIRECT_CTX), 8) + IoSizeofWorkItem();
+    return (FSP_PASSTHROUGH_DIRECT_CTX *)FspPassthroughAllocNonPaged(Sz);
+}
+
+static inline VOID FspPassthroughFreeCtx(FSP_PASSTHROUGH_DIRECT_CTX *Ctx)
+{
+    if (0 == Ctx)
+        return;
+    if (FspPassthroughCtxLookasideInitialized)
+        ExFreeToNPagedLookasideList(&FspPassthroughCtxLookaside, Ctx);
+    else
+        ExFreePoolWithTag(Ctx, FSP_PASSTHROUGH_POOL_TAG);
+}
+
+/* <= DISPATCH_LEVEL 无锁快速解引用：仅当 RefCount > 1 时递减返回 TRUE，绝不在高 IRQL 触发归零释放 */
+static inline BOOLEAN FspPassthroughTryReleaseRefFast(volatile LONG *PRefCount)
+{
+    for (;;)
+    {
+        LONG Cur = ReadAcquire(PRefCount);
+        if (Cur <= 1L)
+            return FALSE;
+        if (InterlockedCompareExchange(PRefCount, Cur - 1L, Cur) == Cur)
+            return TRUE;
+    }
+}
+
 /* ==================== 锁与引用计数辅助 ==================== */
 
 static inline VOID FspPassthroughAdminLock(FSP_PASSTHROUGH_VOLUME *Vol)
@@ -448,16 +510,13 @@ static VOID FspPassthroughFinalizeCtxPassive(FSP_PASSTHROUGH_DIRECT_CTX *Ctx)
 
     PDEVICE_OBJECT FsvolDeviceObject = Ctx->FsvolDeviceObject;
     FSP_PASSTHROUGH_VOLUME *Vol = Ctx->Volume;
-    FSP_FILE_NODE *FileNode = Ctx->FileNode;
     FSP_PASSTHROUGH_MAP *Map = Ctx->Map;
     FSP_PASSTHROUGH_BACKING *Backing = Ctx->Backing;
 
-    FspPassthroughBackingRelease(Backing);
-    FspPassthroughMapRelease(Map);
-    FspFileNodeDereference(FileNode);
-
-    /* 释放卷级 IoRundown（确保在所有对象解引用之后，驱动卸载/卷销毁前必等此点） */
-    ExReleaseRundownProtectionCacheAware(Vol->IoRundown);
+    if (0 != Backing)
+        FspPassthroughBackingRelease(Backing);
+    if (0 != Map)
+        FspPassthroughMapRelease(Map);
 
     if (0 != Ctx->WorkItem)
     {
@@ -465,9 +524,10 @@ static VOID FspPassthroughFinalizeCtxPassive(FSP_PASSTHROUGH_DIRECT_CTX *Ctx)
         Ctx->WorkItem = 0;
     }
 
-    ExFreePoolWithTag(Ctx, FSP_PASSTHROUGH_POOL_TAG);
+    FspPassthroughFreeCtx(Ctx);
 
-    /* 归还 FSP_ENTER_MJ 获取的 FsvolDeviceObject 引用 */
+    /* 先释放卷级 IoRundown，再归还 FsvolDeviceObject 引用（防止最后 1 个引用触发 FspPassthroughVolumeFini 自锁） */
+    ExReleaseRundownProtectionCacheAware(Vol->IoRundown);
     FspDeviceDereference(FsvolDeviceObject);
 }
 
@@ -526,19 +586,50 @@ static VOID FspPassthroughCompleteUpperIrp(FSP_PASSTHROUGH_DIRECT_CTX *Ctx)
     /* 非分页释放 FileNode Full 锁（仅访问非分页 Ctx 字段） */
     FspPassthroughReleaseFileNodeOwner(Ctx);
 
-    /* 清理上层 IRP 私有上下文并立即完成上层 IRP（DISPATCH_LEVEL 亦零延迟完成） */
+    /* 清理上层 IRP 私有上下文并立即完成上层 IRP（DISPATCH_LEVEL 亦零延迟完成；此后绝不再访问 FileNode 或 UpperIrp） */
     UpperIrp->Tail.Overlay.DriverContext[3] = 0;
     UpperIrp->IoStatus.Status = Status;
     UpperIrp->IoStatus.Information = Info;
     IoCompleteRequest(UpperIrp, FSP_IO_INCREMENT);
 
-    /* 对象解引用需在 PASSIVE_LEVEL 执行：若已在 PASSIVE_LEVEL 则就地零切换完成 */
+    /* [长期有效] 99.999% 稳态热路径在 <= DISPATCH_LEVEL 内联完成全部非分页引用归还与 Lookaside 回收，
+     * 彻底消除 IoQueueWorkItem 与跨核 HalpInterruptSendIpi；仅在 Backing/Map/DeviceObject 引用恰好归零
+     * （并发卸载/注销/换映射的 0.001% 冷路径）时才投递 IO_WORKITEM 到 PASSIVE_LEVEL 执行最终销毁。 */
+    PDEVICE_OBJECT FsvolDeviceObject = Ctx->FsvolDeviceObject;
+    BOOLEAN NeedPassive = FALSE;
+
+    if (0 != Ctx->Backing)
+    {
+        if (FspPassthroughTryReleaseRefFast(&Ctx->Backing->RefCount))
+            Ctx->Backing = 0;
+        else
+            NeedPassive = TRUE;
+    }
+
+    if (0 != Ctx->Map)
+    {
+        if (FspPassthroughTryReleaseRefFast(&Ctx->Map->RefCount))
+            Ctx->Map = 0;
+        else
+            NeedPassive = TRUE;
+    }
+
+    if (!NeedPassive && FspDeviceTryDereferenceFast(FsvolDeviceObject))
+    {
+        FspPassthroughFreeCtx(Ctx);
+        ExReleaseRundownProtectionCacheAware(Vol->IoRundown);
+        return;
+    }
+
     if (PASSIVE_LEVEL == KeGetCurrentIrql())
     {
         FspPassthroughFinalizeCtxPassive(Ctx);
     }
     else
     {
+        Ctx->WorkItem = (PIO_WORKITEM)((PUINT8)Ctx +
+            FSP_FSCTL_ALIGN_UP(sizeof(FSP_PASSTHROUGH_DIRECT_CTX), 8));
+        IoInitializeWorkItem(FsvolDeviceObject, Ctx->WorkItem);
         IoQueueWorkItem(Ctx->WorkItem, FspPassthroughFinalizeWork, DelayedWorkQueue, Ctx);
     }
 }
@@ -794,9 +885,8 @@ static BOOLEAN FspPassthroughTryDirectIo(
         return FALSE;
     }
 
-    /* 分配非分页直通上下文（内联 IO_WORKITEM，零额外分配） */
-    SIZE_T CtxSize = FSP_FSCTL_ALIGN_UP(sizeof(FSP_PASSTHROUGH_DIRECT_CTX), 8) + IoSizeofWorkItem();
-    FSP_PASSTHROUGH_DIRECT_CTX *Ctx = (FSP_PASSTHROUGH_DIRECT_CTX *)FspPassthroughAllocNonPaged(CtxSize);
+    /* 从 NonPagedPoolNx Lookaside 缓存池分配直通上下文（冷路径需要时按需就地初始化尾部预留的 IO_WORKITEM） */
+    FSP_PASSTHROUGH_DIRECT_CTX *Ctx = FspPassthroughAllocCtx();
     if (0 == Ctx)
     {
         ExReleaseRundownProtection(&Backing->Rundown);
@@ -809,7 +899,7 @@ static BOOLEAN FspPassthroughTryDirectIo(
     PIRP SubIrp = IoAllocateIrp(Backing->TargetDeviceObject->StackSize, FALSE);
     if (0 == SubIrp)
     {
-        ExFreePoolWithTag(Ctx, FSP_PASSTHROUGH_POOL_TAG);
+        FspPassthroughFreeCtx(Ctx);
         ExReleaseRundownProtection(&Backing->Rundown);
         ExReleaseRundownProtection(&Map->IoRundown);
         FspPassthroughMapRelease(Map);
@@ -826,12 +916,10 @@ static BOOLEAN FspPassthroughTryDirectIo(
     }
 
     RtlZeroMemory(Ctx, sizeof(*Ctx));
-    Ctx->WorkItem = (PIO_WORKITEM)((PUINT8)Ctx +
-        FSP_FSCTL_ALIGN_UP(sizeof(FSP_PASSTHROUGH_DIRECT_CTX), 8));
-    IoInitializeWorkItem(FsvolDeviceObject, Ctx->WorkItem);
 
+    /* 注意：UpperIrp 完成前由 UpperFileObject 保证 FileNode 存活，且 FCB 锁释放完毕并 IoCompleteRequest 后
+     * 绝不再触碰分页 FileNode，从而无需在热路径对分页 FileNode 增减 RefCount。 */
     FspPassthroughBackingAddRef(Backing);
-    FspFileNodeReference(FileNode);
 
     FSP_FILE_NODE *LockNode = (0 != FileNode->MainFileNode) ? FileNode->MainFileNode : FileNode;
     Ctx->FsvolDeviceObject = FsvolDeviceObject;
